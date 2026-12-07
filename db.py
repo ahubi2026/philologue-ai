@@ -202,6 +202,12 @@ def _run_init_ddl() -> None:
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS question_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS changed_mind TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS discussion_question TEXT NOT NULL DEFAULT ''",
+            # Supabase 공개 Data API(PostgREST) 무단 접근 차단: 모든 테이블 RLS 기본 활성화
+            "ALTER TABLE users ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE sessions ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE answers ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE chat_logs ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE reflections ENABLE ROW LEVEL SECURITY",
         ]
         with get_conn() as conn:
             for stmt in pg_ddl:
