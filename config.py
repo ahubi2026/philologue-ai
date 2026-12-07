@@ -58,6 +58,12 @@ DEFAULT_MIN_ANSWER_LEN = 30
 
 # 5단계 소크라테스 AI 대화 설정
 MAX_CHAT_TURNS = int(get_setting("PHILOLOGUE_MAX_TURNS", "8"))
+# 학생 1인당 하루 실API(Gemini/OpenAI) 응답 상한 (0이면 무제한, 교사는 제한 제외)
+DAILY_AI_QUOTA = int(get_setting("PHILOLOGUE_DAILY_AI_QUOTA", "40"))
+
+# 로그인 세션 보안 설정 (절대 만료 시간 및 비활동 자동 만료 분)
+SESSION_TTL_HOURS = int(get_setting("PHILOLOGUE_SESSION_TTL_HOURS", "8"))
+SESSION_IDLE_MINUTES = int(get_setting("PHILOLOGUE_SESSION_IDLE_MINUTES", "120"))
 
 # 7단계 교사·연구자 계정 가입용 초대 코드
 TEACHER_ACCESS_CODE = get_setting("PHILOLOGUE_TEACHER_CODE", "teacher2026")
@@ -97,6 +103,7 @@ CHANGE_TYPE_LABELS = {
 # Streamlit session_state 초기값
 SESSION_DEFAULTS = {
     "user": None,
+    "session_token": None,
     "page": "grades",
     "grade_id": None,
     "book_id": None,

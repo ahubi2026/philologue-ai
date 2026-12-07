@@ -1,9 +1,14 @@
 """views/auth.py — 0~2단계: 로그인, 회원가입, AI 사용 약속(사전 준비)"""
+import time
+
 import streamlit as st
 
 import config
 import db
 from views.state import go, set_logged_in_session
+
+_MAX_LOGIN_FAILS = 5
+_LOCKOUT_SECONDS = 30
 
 
 def show_login() -> None:
@@ -13,19 +18,39 @@ def show_login() -> None:
     tab_login, tab_signup = st.tabs(["로그인", "회원가입"])
 
     with tab_login:
+        lock_until = float(st.session_state.get("login_lock_until", 0.0))
+        now = time.time()
+        locked_remain = int(lock_until - now) if lock_until > now else 0
+        if locked_remain > 0:
+            st.warning(f"🔒 비밀번호 입력 오류가 반복되어 {locked_remain}초간 로그인을 잠시 제한합니다.")
+
         with st.form("login_form"):
             username = st.text_input("아이디")
             password = st.text_input("비밀번호", type="password")
-            submitted = st.form_submit_button("로그인", use_container_width=True)
-        if submitted:
+            remember_refresh = st.checkbox(
+                "새로고침(F5) 시 로그인 유지 (학교 공용 PC에서는 체크 해제 권장)",
+                value=True,
+                help="체크를 해제하면 주소창에 세션 토큰을 남기지 않으며, 탭을 닫거나 새로고침하면 즉시 로그아웃됩니다.",
+            )
+            submitted = st.form_submit_button("로그인", use_container_width=True, disabled=locked_remain > 0)
+        if submitted and locked_remain <= 0:
             user = db.verify_user(username, password)
             if user:
-                set_logged_in_session(user)
+                st.session_state.login_fail_count = 0
+                st.session_state.login_lock_until = 0.0
+                set_logged_in_session(user, remember_refresh=remember_refresh)
                 start_page = "teacher" if user.get("role") == "teacher" else "grades"
                 go(start_page, grade_id=None, book_id=None, question_id=None)
                 st.rerun()
             else:
-                st.error("아이디 또는 비밀번호가 올바르지 않습니다.")
+                fails = int(st.session_state.get("login_fail_count", 0)) + 1
+                st.session_state.login_fail_count = fails
+                if fails >= _MAX_LOGIN_FAILS:
+                    st.session_state.login_lock_until = time.time() + _LOCKOUT_SECONDS
+                    st.session_state.login_fail_count = 0
+                    st.error(f"로그인에 {_MAX_LOGIN_FAILS}회 연속 실패하여 {_LOCKOUT_SECONDS}초간 입력을 제한합니다.")
+                else:
+                    st.error(f"아이디 또는 비밀번호가 올바르지 않습니다. (실패 {fails}/{_MAX_LOGIN_FAILS}회)")
 
     with tab_signup:
         st.info("진짜 이름 대신 **별명(닉네임)**을 써 주세요. 비밀번호는 다른 사람이 볼 수 없도록 안전하게 보관합니다.")

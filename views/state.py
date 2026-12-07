@@ -33,11 +33,21 @@ def _sync_nav_params() -> None:
             del st.query_params[param]
 
 
-def set_logged_in_session(user: dict) -> None:
-    """로그인 성공 시 DB 세션 토큰을 발급하고 URL 쿼리 파라미터에 저장한다."""
-    token = db.create_session(user["id"])
+def set_logged_in_session(user: dict, remember_refresh: bool = True) -> None:
+    """로그인 성공 시 세션을 설정한다.
+
+    - remember_refresh=True (개인 기기): DB에 해시된 세션 토큰을 저장하고 F5 복원용 sid를 설정한다.
+    - remember_refresh=False (공용 PC 모드): URL에 sid를 전혀 남기지 않고 메모리 세션만 유지한다.
+    """
     st.session_state.user = user
-    st.query_params["sid"] = token
+    if remember_refresh:
+        token = db.create_session(user["id"])
+        st.session_state.session_token = token
+        st.query_params["sid"] = token
+    else:
+        st.session_state.session_token = None
+        if "sid" in st.query_params:
+            del st.query_params["sid"]
 
 
 def restore_session_from_url() -> None:
@@ -53,6 +63,7 @@ def restore_session_from_url() -> None:
         return
 
     st.session_state.user = user
+    st.session_state.session_token = token
     page = st.query_params.get("page")
     if page in VALID_PAGES:
         st.session_state.page = page
@@ -61,10 +72,13 @@ def restore_session_from_url() -> None:
     st.session_state.question_id = st.query_params.get("q") or None
 
 
-def logout_session() -> None:
-    """로그아웃 시 DB 세션 토큰과 URL 파라미터·세션 상태를 모두 정리한다."""
-    token = st.query_params.get("sid")
-    if token:
+def logout_session(revoke_all: bool = True) -> None:
+    """로그아웃 시 DB 세션 토큰(기본: 해당 계정의 모든 기기 세션)과 URL·세션 상태를 정리한다."""
+    user = st.session_state.get("user")
+    token = st.session_state.get("session_token") or st.query_params.get("sid")
+    if revoke_all and user and user.get("id"):
+        db.delete_all_user_sessions(user["id"])
+    elif token:
         db.delete_session(token)
     st.query_params.clear()
     reset_session_state()

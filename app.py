@@ -76,9 +76,17 @@ def show_sidebar() -> None:
             st.session_state.user["reading_level"] = chosen_level
             st.rerun()
 
+        if user.get("role") != "teacher" and config.DAILY_AI_QUOTA > 0:
+            used_today = db.count_today_ai_calls(user["id"])
+            st.caption(f"📊 오늘 AI 대화 사용: **{used_today} / {config.DAILY_AI_QUOTA}회**")
+
         st.divider()
+        if st.session_state.get("session_token"):
+            st.caption(f"🔒 비활동 {config.SESSION_IDLE_MINUTES}분 후 자동 만료")
+        else:
+            st.caption("🔒 공용 PC 보호 모드 (URL 토큰 없음)")
         if st.button("로그아웃", use_container_width=True):
-            logout_session()
+            logout_session(revoke_all=True)
             st.rerun()
 
 

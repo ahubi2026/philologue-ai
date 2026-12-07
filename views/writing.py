@@ -3,6 +3,7 @@ import streamlit as st
 
 import catalog
 import db
+import pii_guard
 from views.state import go
 
 
@@ -42,7 +43,10 @@ def show_question() -> None:
 
     if saved:
         cleaned = text.strip()
-        if len(cleaned) < min_len:
+        found_pii = pii_guard.detect_pii(cleaned)
+        if found_pii:
+            st.error(pii_guard.format_pii_warning(found_pii))
+        elif len(cleaned) < min_len:
             st.warning(f"조금 더 자세히 써 볼까요? 최소 {min_len}자 이상 써 주세요. (지금 {len(cleaned)}자)")
         else:
             db.save_answer(user_id, book["id"], q["id"], cleaned)

@@ -10,6 +10,7 @@ import streamlit as st
 import catalog
 import config
 import db
+import pii_guard
 from views.state import go
 
 
@@ -98,7 +99,10 @@ def show_reflection() -> None:
     if submitted:
         cleaned_final = final_text.strip()
         cleaned_dq = discussion_q.strip()
-        if len(cleaned_final) < min_len:
+        found_pii = pii_guard.detect_pii(f"{cleaned_final}\n{cleaned_dq}")
+        if found_pii:
+            st.error(pii_guard.format_pii_warning(found_pii))
+        elif len(cleaned_final) < min_len:
             st.warning(f"최종 판단과 이유를 최소 {min_len}자 이상 적어 주세요. (지금 {len(cleaned_final)}자)")
         elif len(cleaned_dq) < 8:
             st.warning("친구들과 나눌 토론 질문을 8자 이상으로 한 문장 적어 주세요.")

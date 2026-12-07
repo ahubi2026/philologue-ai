@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import config
 
 DB_PATH = config.DB_PATH
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _INITIALIZED_TARGETS: set[tuple[str, str, int]] = set()
 _INIT_LOCK = threading.Lock()
 
@@ -188,10 +188,11 @@ def _run_init_ddl() -> None:
             """,
             """
             CREATE TABLE IF NOT EXISTS sessions (
-                token      TEXT PRIMARY KEY,
-                user_id    INTEGER NOT NULL REFERENCES users(id),
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+                token        TEXT PRIMARY KEY,
+                user_id      INTEGER NOT NULL REFERENCES users(id),
+                created_at   TEXT NOT NULL,
+                expires_at   TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL DEFAULT ''
             )
             """,
             """
@@ -237,6 +238,7 @@ def _run_init_ddl() -> None:
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS question_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS changed_mind TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS discussion_question TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_at TEXT NOT NULL DEFAULT ''",
             # Supabase 공개 Data API(PostgREST) 무단 접근 차단: 모든 테이블 RLS 기본 활성화
             "ALTER TABLE users ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE sessions ENABLE ROW LEVEL SECURITY",
@@ -303,10 +305,11 @@ def _run_init_ddl() -> None:
                 );
 
                 CREATE TABLE IF NOT EXISTS sessions (
-                    token      TEXT PRIMARY KEY,
-                    user_id    INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
+                    token        TEXT PRIMARY KEY,
+                    user_id      INTEGER NOT NULL,
+                    created_at   TEXT NOT NULL,
+                    expires_at   TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL DEFAULT '',
                     FOREIGN KEY (user_id) REFERENCES users(id)
                 );
 
@@ -353,6 +356,7 @@ def _run_init_ddl() -> None:
             _ensure_column_sqlite(conn, "reflections", "question_id", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "reflections", "changed_mind", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "reflections", "discussion_question", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column_sqlite(conn, "sessions", "last_seen_at", "TEXT NOT NULL DEFAULT ''")
 
 
 # ---------- 비밀번호 처리 ----------
@@ -425,43 +429,81 @@ def set_pledge_agreed(user_id: int) -> None:
         _exec(conn, "UPDATE users SET pledge_agreed = 1 WHERE id = ?", (user_id,))
 
 
-# ---------- 로그인 세션 토큰 (F5 새로고침 유지) ----------
-def create_session(user_id: int, ttl_hours: int = 24) -> str:
-    """암호학적 랜덤 세션 토큰을 생성해 DB에 저장한다."""
+# ---------- 로그인 세션 토큰 (SHA-256 해시 저장 + 절대/비활동 만료) ----------
+def _hash_session_token(token: str) -> str:
+    """세션 토큰 원문을 DB에 남기지 않도록 SHA-256 해시 문자열로 변환한다."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id: int, ttl_hours: int | None = None) -> str:
+    """암호학적 랜덤 세션 토큰을 생성하고, DB에는 SHA-256 해시만 저장한다."""
+    hours = config.SESSION_TTL_HOURS if ttl_hours is None else ttl_hours
     now = datetime.now()
-    expires = now + timedelta(hours=ttl_hours)
-    token = secrets.token_urlsafe(24)
+    now_iso = now.isoformat(timespec="seconds")
+    expires_iso = (now + timedelta(hours=hours)).isoformat(timespec="seconds")
+    raw_token = secrets.token_urlsafe(24)
+    stored_token = _hash_session_token(raw_token)
     with get_conn() as conn:
-        _exec(conn, "DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(timespec="seconds"),))
+        _exec(conn, "DELETE FROM sessions WHERE expires_at < ?", (now_iso,))
         _exec(
             conn,
-            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-            (token, user_id, now.isoformat(timespec="seconds"), expires.isoformat(timespec="seconds")),
+            "INSERT INTO sessions (token, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+            (stored_token, user_id, now_iso, expires_iso, now_iso),
         )
-    return token
+    return raw_token
 
 
 def get_user_by_session(token: str) -> dict | None:
-    """유효한 세션 토큰이면 최신 사용자 정보(dict), 만료/무효이면 None을 반환한다."""
+    """유효한 세션 토큰이면 최신 사용자 정보(dict), 만료(절대/비활동)·무효이면 None을 반환한다."""
     if not token:
         return None
-    now_iso = datetime.now().isoformat(timespec="seconds")
+    now = datetime.now()
+    now_iso = now.isoformat(timespec="seconds")
+    hashed = _hash_session_token(token)
     with get_conn() as conn:
         row = _exec(
             conn,
             """
-            SELECT u.id, u.username, u.nickname, u.role, u.reading_level, u.pledge_agreed, u.diagnostic_done, s.expires_at
+            SELECT s.token AS stored_token, s.expires_at, s.last_seen_at,
+                   u.id, u.username, u.nickname, u.role, u.reading_level, u.pledge_agreed, u.diagnostic_done
             FROM sessions s
             JOIN users u ON u.id = s.user_id
-            WHERE s.token = ?
+            WHERE s.token = ? OR s.token = ?
             """,
-            (token,),
+            (hashed, token),
         ).fetchone()
         if row is None:
             return None
+
+        # 절대 만료 확인
         if row["expires_at"] < now_iso:
-            _exec(conn, "DELETE FROM sessions WHERE token = ?", (token,))
+            _exec(conn, "DELETE FROM sessions WHERE token = ?", (row["stored_token"],))
             return None
+
+        # 비활동(Idle) 만료 확인
+        last_seen = row["last_seen_at"] or ""
+        if last_seen and config.SESSION_IDLE_MINUTES > 0:
+            try:
+                idle_limit = datetime.fromisoformat(last_seen) + timedelta(minutes=config.SESSION_IDLE_MINUTES)
+                if now > idle_limit:
+                    _exec(conn, "DELETE FROM sessions WHERE token = ?", (row["stored_token"],))
+                    return None
+            except ValueError:
+                pass
+
+        # 최근 활동 시각 갱신 (기존 평문 토큰이 남아 있으면 이 기회에 해시로 업그레이드)
+        if row["stored_token"] != hashed:
+            _exec(
+                conn,
+                "UPDATE sessions SET token = ?, last_seen_at = ? WHERE token = ?",
+                (hashed, now_iso, row["stored_token"]),
+            )
+        else:
+            _exec(
+                conn,
+                "UPDATE sessions SET last_seen_at = ? WHERE token = ?",
+                (now_iso, hashed),
+            )
     return {
         "id": row["id"],
         "username": row["username"],
@@ -474,11 +516,18 @@ def get_user_by_session(token: str) -> dict | None:
 
 
 def delete_session(token: str) -> None:
-    """로그아웃 시 DB에서 세션 토큰을 즉시 삭제한다."""
+    """로그아웃 시 DB에서 해당 세션 토큰을 즉시 삭제한다."""
     if not token:
         return
+    hashed = _hash_session_token(token)
     with get_conn() as conn:
-        _exec(conn, "DELETE FROM sessions WHERE token = ?", (token,))
+        _exec(conn, "DELETE FROM sessions WHERE token = ? OR token = ?", (hashed, token))
+
+
+def delete_all_user_sessions(user_id: int) -> None:
+    """해당 계정의 모든 기기·브라우저 세션 토큰을 일괄 폐기한다."""
+    with get_conn() as conn:
+        _exec(conn, "DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
 
 def update_reading_level(user_id: int, reading_level: str) -> None:
@@ -579,6 +628,25 @@ def count_user_turns(user_id: int, question_id: str) -> int:
             conn,
             "SELECT COUNT(*) AS cnt FROM chat_logs WHERE user_id = ? AND question_id = ? AND role = 'user'",
             (user_id, question_id),
+        ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def count_today_ai_calls(user_id: int) -> int:
+    """오늘(00:00:00 이후) 해당 사용자가 생성한 실API(비데모) AI 응답 횟수를 반환한다."""
+    today_start = datetime.now().strftime("%Y-%m-%dT00:00:00")
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            """
+            SELECT COUNT(*) AS cnt
+            FROM chat_logs
+            WHERE user_id = ?
+              AND role = 'assistant'
+              AND created_at >= ?
+              AND model_name NOT LIKE 'demo%'
+            """,
+            (user_id, today_start),
         ).fetchone()
     return int(row["cnt"]) if row else 0
 

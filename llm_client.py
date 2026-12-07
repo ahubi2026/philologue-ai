@@ -8,6 +8,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 
 import config
 
@@ -194,6 +195,229 @@ def _call_gemini(system_prompt: str, messages: list[dict], model_name: str) -> t
         raise RuntimeError(
             f"{last_err} (자동 시도한 모델: {', '.join(tried)})"
         ) from last_err
+
+
+def _open_sse_stream(url: str, payload: dict, headers: dict, max_retries: int = 2):
+    """SSE 스트리밍 HTTP 응답 핸들을 연다. 429/503 시 짧은 재시도 후 예외를 올린다."""
+    data = json.dumps(payload).encode("utf-8")
+    last_err: Exception | None = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            return urllib.request.urlopen(req, timeout=config.LLM_TIMEOUT_SECONDS)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            if e.code in (429, 503) and attempt + 1 < max_retries:
+                time.sleep(1.0)
+                continue
+            if e.code == 503:
+                last_err = APIStatusError(
+                    503,
+                    "구글 AI 서버에 일시적으로 사용자가 몰렸습니다(HTTP 503). 잠시 후 다시 보내 주세요.",
+                )
+            elif e.code == 429:
+                last_err = APIStatusError(
+                    429,
+                    "무료 API 요청 한도를 잠시 초과했습니다(HTTP 429). 잠시 후 다시 시도해 주세요.",
+                )
+            else:
+                last_err = APIStatusError(e.code, f"API 응답 오류 (HTTP {e.code}): {body[:240]}")
+            break
+        except TimeoutError:
+            last_err = APIStatusError(
+                504,
+                "AI 서버 응답 시간이 초과되었습니다(Timeout). 예비 모델로 전환하거나 잠시 후 다시 시도해 주세요.",
+            )
+            break
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, TimeoutError):
+                last_err = APIStatusError(
+                    504,
+                    "AI 서버 응답 시간이 초과되었습니다(Timeout). 잠시 후 다시 시도해 주세요.",
+                )
+            else:
+                last_err = RuntimeError(f"네트워크 연결 오류: {e.reason}")
+            break
+    raise last_err if last_err else RuntimeError("알 수 없는 API 오류가 발생했습니다.")
+
+
+def _stream_gemini_once(system_prompt: str, messages: list[dict], model_name: str) -> Iterator[str]:
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:streamGenerateContent?alt=sse"
+    )
+    contents = []
+    for m in messages:
+        role = "model" if m["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": m["content"]}]})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.6,
+            "maxOutputTokens": 1024,
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": config.GEMINI_API_KEY,
+    }
+    resp = _open_sse_stream(url, payload, headers)
+    yielded = False
+    try:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            candidates = chunk.get("candidates") or []
+            if not candidates:
+                continue
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            piece = "".join(p.get("text", "") for p in parts)
+            if piece:
+                yielded = True
+                yield piece
+    finally:
+        resp.close()
+    if not yielded:
+        raise RuntimeError("Gemini 스트림에서 빈 응답이 반환되었습니다.")
+
+
+def _stream_gemini(
+    system_prompt: str,
+    messages: list[dict],
+    model_name: str,
+    meta: dict,
+) -> Iterator[str]:
+    """기본 Gemini 모델로 스트리밍을 시도하고, 연결 실패(404/429/503/504) 시 예비 모델로 자동 전환한다."""
+    retryable = (404, 429, 503, 504)
+    candidates = [model_name]
+    tried: list[str] = []
+    last_err: Exception | None = None
+    idx = 0
+
+    while idx < len(candidates):
+        current = candidates[idx]
+        idx += 1
+        tried.append(current)
+        emitted = False
+        try:
+            meta["model"] = f"gemini:{current}"
+            for piece in _stream_gemini_once(system_prompt, messages, current):
+                emitted = True
+                yield piece
+            return
+        except APIStatusError as err:
+            last_err = err
+            if emitted or err.code not in retryable:
+                raise
+            if len(candidates) == 1:
+                candidates.extend(_discover_fallback_gemini_models(exclude=model_name))
+
+    raise RuntimeError(
+        f"{last_err} (자동 시도한 모델: {', '.join(tried)})"
+    ) from last_err
+
+
+def _stream_openai(system_prompt: str, messages: list[dict], model_name: str) -> Iterator[str]:
+    url = "https://api.openai.com/v1/chat/completions"
+    openai_messages = [{"role": "system", "content": system_prompt}]
+    for m in messages:
+        openai_messages.append({"role": m["role"], "content": m["content"]})
+
+    payload = {
+        "model": model_name,
+        "messages": openai_messages,
+        "temperature": 0.6,
+        "max_tokens": 350,
+        "stream": True,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {config.OPENAI_API_KEY}",
+    }
+    resp = _open_sse_stream(url, payload, headers)
+    yielded = False
+    try:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            piece = (choices[0].get("delta") or {}).get("content") or ""
+            if piece:
+                yielded = True
+                yield piece
+    finally:
+        resp.close()
+    if not yielded:
+        raise RuntimeError("OpenAI 스트림에서 빈 응답이 반환되었습니다.")
+
+
+def _stream_demo_text(text: str, delay: float = 0.02) -> Iterator[str]:
+    """데모 모드에서도 실시간 스트리밍 체감을 제공하기 위해 어절 단위로 출력한다."""
+    words = text.split(" ")
+    for i, word in enumerate(words):
+        yield word + (" " if i + 1 < len(words) else "")
+        if delay > 0:
+            time.sleep(delay)
+
+
+def stream_socratic_reply(
+    *,
+    system_prompt: str,
+    messages: list[dict],
+    preferred_provider: str | None,
+    book: dict,
+    question: dict,
+    first_answer: str,
+    reading_level: str,
+    turn_no: int,
+    max_turns: int,
+    demo_delay: float = 0.02,
+) -> tuple[Iterator[str], dict, str | None]:
+    """소크라테스 AI 응답을 실시간 스트림으로 생성한다.
+
+    반환값: (text_chunk_iterator, meta_dict, notice)
+    - meta_dict["model"]에는 실제로 응답을 생성한 모델명이 기록된다.
+    """
+    provider, model_name, notice = resolve_provider(preferred_provider)
+    meta = {"provider": provider, "model": f"{provider}:{model_name}" if provider != "demo" else model_name}
+
+    if provider == "gemini":
+        return _stream_gemini(system_prompt, messages, model_name, meta), meta, notice
+
+    if provider == "openai":
+        return _stream_openai(system_prompt, messages, model_name), meta, notice
+
+    last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), None)
+    reply = _generate_demo_reply(
+        book=book,
+        question=question,
+        first_answer=first_answer,
+        last_user_text=last_user if turn_no > 0 else None,
+        reading_level=reading_level,
+        turn_no=turn_no,
+        max_turns=max_turns,
+    )
+    return _stream_demo_text(reply, delay=demo_delay), meta, notice
 
 
 def _call_openai(system_prompt: str, messages: list[dict], model_name: str) -> str:
