@@ -644,9 +644,9 @@ def count_today_ai_calls(user_id: int) -> int:
             WHERE user_id = ?
               AND role = 'assistant'
               AND created_at >= ?
-              AND model_name NOT LIKE 'demo%'
+              AND model_name NOT LIKE ?
             """,
-            (user_id, today_start),
+            (user_id, today_start, "demo%"),
         ).fetchone()
     return int(row["cnt"]) if row else 0
 
