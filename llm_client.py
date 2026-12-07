@@ -387,3 +387,70 @@ def generate_socratic_reply(
         max_turns=max_turns,
     )
     return reply, model_name, notice
+
+
+def _demo_question_drafts(title: str, theme: str, focus: str) -> list[str]:
+    theme_txt = theme.strip() or "핵심 주제"
+    focus_txt = focus.strip() or "비판적 사고"
+    return [
+        f"『{title}』에서 '{theme_txt}'은(는) 주인공이나 주요 인물에게 어떤 의미로 다가오나요?",
+        f"그렇게 해석한 근거가 되는 책 속 장면이나 대사는 무엇이며, 그 장면에서 무엇을 추론할 수 있나요?",
+        f"『{title}』의 인물 선택이나 핵심 쟁점에 대해 반대 입장에서 비판한다면 어떤 반론이 가능할까요? ({focus_txt} 관점)",
+        f"『{title}』이(가) 던지는 '{theme_txt}'의 질문을 오늘날 나의 삶이나 우리 사회에 연결해 본다면 어떤 판단을 내리고 싶나요?",
+    ]
+
+
+def generate_book_question_drafts(
+    *,
+    grade_name: str,
+    title: str,
+    author: str,
+    theme: str,
+    focus: str,
+    context_for_ai: str,
+    preferred_provider: str | None = None,
+) -> tuple[list[str], str]:
+    """교사용 도서 CMS에서 4단계(해석·근거추론·반론평가·나와연결) 문항 초안 4개를 생성한다."""
+    provider, model_name, _ = resolve_provider(preferred_provider)
+    if provider == "demo":
+        return _demo_question_drafts(title, theme, focus), "demo-draft-v1"
+
+    sys_prompt = (
+        "당신은 한국 초·중·고 소크라테스식 독서교육 문항 설계 전문가입니다. "
+        "반드시 JSON 배열 형식([\"질문1\", \"질문2\", \"질문3\", \"질문4\"])으로만 출력하세요. "
+        "다른 설명이나 마크다운 코드펜스 없이 순수 JSON 배열 4개 문장만 반환합니다."
+    )
+    user_prompt = (
+        f"대상 학년: {grade_name}\n"
+        f"도서명: {title} (저자: {author or '미상'})\n"
+        f"주제: {theme or '미정'}\n"
+        f"중점 사고력: {focus or '비판적 사고'}\n"
+        f"교사 제공 핵심 맥락: {context_for_ai or '(없음)'}\n\n"
+        "위 책과 대상 학년 수준에 맞는 소크라테스식 독서 문항 4개를 순서대로 만들어 주세요:\n"
+        "1) 해석 (핵심 개념·상징·인물의 의도 묻기)\n"
+        "2) 근거·추론 (본문 장면·표현 근거와 추론 묻기)\n"
+        "3) 반론·평가 (정답 없는 윤리적·논리적 딜레마와 반대 관점 묻기)\n"
+        "4) 나와 연결하기 (학습자 경험·오늘날 사회와 연결하기)\n"
+        "각 질문은 한국어 존댓말 1~2문장으로 명확하고 열려 있게 작성하세요."
+    )
+    msgs = [{"role": "user", "content": user_prompt}]
+    try:
+        if provider == "gemini":
+            raw, used = _call_gemini(sys_prompt, msgs, model_name)
+            used_label = f"gemini:{used}"
+        else:
+            raw = _call_openai(sys_prompt, msgs, model_name)
+            used_label = f"openai:{model_name}"
+
+        cleaned = raw.strip()
+        if "```" in cleaned:
+            cleaned = cleaned.replace("```json", "").replace("```", "").strip()
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start != -1 and end != -1 and end > start:
+            arr = json.loads(cleaned[start : end + 1])
+            if isinstance(arr, list) and len(arr) >= 4:
+                return [str(arr[i]).strip() for i in range(4)], used_label
+    except Exception:
+        pass
+    return _demo_question_drafts(title, theme, focus), "demo-fallback"

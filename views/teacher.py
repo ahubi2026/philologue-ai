@@ -17,6 +17,7 @@ import catalog
 import charts
 import config
 import db
+from views import cms
 from views.state import go
 
 
@@ -282,12 +283,13 @@ def show_dashboard() -> None:
     m3.metric("AI 대화 턴", f"{sum(s['user_turns'] for s in students)}턴")
     m4.metric("성찰 완료 / 오류 표시", f"{sum(s['reflected_q'] for s in students)}건 / {len(flagged_logs)}건")
 
-    tab_students, tab_review, tab_compare, tab_audit, tab_export = st.tabs(
+    tab_students, tab_review, tab_compare, tab_audit, tab_cms, tab_export = st.tabs(
         [
             "👥 학생·수준 관리",
             "🔎 학생 사고 과정 열람",
             "📈 학생 비교·통계 분석",
             "📌 오류 점검 · 토론 질문",
+            "📚 도서·문항 관리",
             "📊 연구용 CSV 내보내기",
         ]
     )
@@ -692,7 +694,11 @@ def show_dashboard() -> None:
                         f"작성자: {d['anon_id']} ({d['nickname']}) · {_book_label(d['book_id'])} · 생각 변화: {d['changed_mind']} · {d['created_at'].replace('T', ' ')}"
                     )
 
-    # ---------- 탭 4: 연구용 익명 CSV 다운로드 ----------
+    # ---------- 탭 5: 교사용 도서·문항 관리 (CMS) ----------
+    with tab_cms:
+        cms.show_book_manager()
+
+    # ---------- 탭 6: 연구용 익명 CSV 다운로드 ----------
     with tab_export:
         st.subheader("📊 연구 분석용 익명 데이터 내보내기")
         st.info(

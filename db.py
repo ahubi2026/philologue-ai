@@ -6,6 +6,7 @@
 """
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -192,6 +193,25 @@ def _run_init_ddl() -> None:
                 expires_at TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS custom_books (
+                book_id        TEXT PRIMARY KEY,
+                grade_id       TEXT NOT NULL,
+                session        INTEGER NOT NULL,
+                theme          TEXT NOT NULL,
+                title          TEXT NOT NULL,
+                author         TEXT NOT NULL DEFAULT '',
+                publisher      TEXT NOT NULL DEFAULT '',
+                focus          TEXT NOT NULL DEFAULT '',
+                difficulty     TEXT NOT NULL DEFAULT 'standard',
+                context_for_ai TEXT NOT NULL DEFAULT '',
+                questions_json TEXT NOT NULL,
+                is_active      INTEGER NOT NULL DEFAULT 1,
+                is_override    INTEGER NOT NULL DEFAULT 0,
+                created_by     INTEGER,
+                updated_at     TEXT NOT NULL
+            )
+            """,
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'student'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS reading_level TEXT NOT NULL DEFAULT 'standard'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS pledge_agreed INTEGER NOT NULL DEFAULT 0",
@@ -208,6 +228,7 @@ def _run_init_ddl() -> None:
             "ALTER TABLE answers ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE chat_logs ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE reflections ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE custom_books ENABLE ROW LEVEL SECURITY",
         ]
         with get_conn() as conn:
             for stmt in pg_ddl:
@@ -271,6 +292,24 @@ def _run_init_ddl() -> None:
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES users(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS custom_books (
+                    book_id        TEXT PRIMARY KEY,
+                    grade_id       TEXT NOT NULL,
+                    session        INTEGER NOT NULL,
+                    theme          TEXT NOT NULL,
+                    title          TEXT NOT NULL,
+                    author         TEXT NOT NULL DEFAULT '',
+                    publisher      TEXT NOT NULL DEFAULT '',
+                    focus          TEXT NOT NULL DEFAULT '',
+                    difficulty     TEXT NOT NULL DEFAULT 'standard',
+                    context_for_ai TEXT NOT NULL DEFAULT '',
+                    questions_json TEXT NOT NULL,
+                    is_active      INTEGER NOT NULL DEFAULT 1,
+                    is_override    INTEGER NOT NULL DEFAULT 0,
+                    created_by     INTEGER,
+                    updated_at     TEXT NOT NULL
                 );
                 """
             )
@@ -953,3 +992,102 @@ def get_comparison_records(user_ids: list[int] | None = None) -> list[dict]:
                     }
                 )
     return records
+
+
+# ---------- 8단계(고도화 1-①): 교사용 커스텀 도서·문항 CMS ----------
+def list_custom_books() -> list[dict]:
+    """DB에 저장된 교사 추가/수정 도서 전체를 반환한다."""
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT book_id, grade_id, session, theme, title, author, publisher, focus,
+                   difficulty, context_for_ai, questions_json, is_active, is_override,
+                   created_by, updated_at
+            FROM custom_books
+            ORDER BY grade_id ASC, session ASC, book_id ASC
+            """,
+        ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["questions"] = json.loads(item["questions_json"])
+        except Exception:
+            item["questions"] = []
+        item["is_active"] = bool(item["is_active"])
+        item["is_override"] = bool(item["is_override"])
+        out.append(item)
+    return out
+
+
+def upsert_custom_book(
+    *,
+    book_id: str,
+    grade_id: str,
+    session: int,
+    theme: str,
+    title: str,
+    author: str,
+    publisher: str,
+    focus: str,
+    difficulty: str,
+    context_for_ai: str,
+    questions: list[dict],
+    is_active: bool = True,
+    is_override: bool = False,
+    created_by: int | None = None,
+) -> None:
+    """교사가 추가하거나 수정한 도서·4단계 문항을 저장(신규/덮어쓰기)한다."""
+    now = datetime.now().isoformat(timespec="seconds")
+    q_json = json.dumps(questions, ensure_ascii=False)
+    with get_conn() as conn:
+        _exec(
+            conn,
+            """
+            INSERT INTO custom_books (
+                book_id, grade_id, session, theme, title, author, publisher, focus,
+                difficulty, context_for_ai, questions_json, is_active, is_override,
+                created_by, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_id) DO UPDATE SET
+                grade_id = EXCLUDED.grade_id,
+                session = EXCLUDED.session,
+                theme = EXCLUDED.theme,
+                title = EXCLUDED.title,
+                author = EXCLUDED.author,
+                publisher = EXCLUDED.publisher,
+                focus = EXCLUDED.focus,
+                difficulty = EXCLUDED.difficulty,
+                context_for_ai = EXCLUDED.context_for_ai,
+                questions_json = EXCLUDED.questions_json,
+                is_active = EXCLUDED.is_active,
+                is_override = EXCLUDED.is_override,
+                created_by = EXCLUDED.created_by,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (
+                book_id.strip(),
+                grade_id.strip(),
+                int(session),
+                theme.strip(),
+                title.strip(),
+                author.strip(),
+                publisher.strip(),
+                focus.strip(),
+                difficulty.strip(),
+                context_for_ai.strip(),
+                q_json,
+                1 if is_active else 0,
+                1 if is_override else 0,
+                created_by,
+                now,
+            ),
+        )
+
+
+def delete_custom_book(book_id: str) -> None:
+    """커스텀 도서를 삭제하거나 기본 도서 오버라이드를 원복한다."""
+    with get_conn() as conn:
+        _exec(conn, "DELETE FROM custom_books WHERE book_id = ?", (book_id.strip(),))
