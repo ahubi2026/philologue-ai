@@ -87,9 +87,10 @@ def show_reflection() -> None:
             height=200,
             placeholder="처음에는 ~라고 생각했지만, 책의 ~ 장면과 반대 입장을 다시 생각해 보니 최종적으로는 ~라고 판단한다. 왜냐하면...",
         )
-        discussion_q = st.text_input(
+        discussion_q = st.text_area(
             "💬 친구들과 함께 토론해 보고 싶은 나만의 질문 1개",
             value=latest_ref["discussion_question"] if latest_ref else "",
+            height=78,
             placeholder="예: 만약 내가 주인공의 친구였다면 같은 선택을 응원했을까?",
         )
         submitted = st.form_submit_button("최종 판단·성찰일지 저장하기 💾", type="primary", use_container_width=True)

@@ -72,30 +72,27 @@ def _render_add_book(grades: list[dict], teacher_user_id: int) -> None:
     is_active = st.checkbox("저장 즉시 학생 화면에 공개하기", value=True, key="cms_add_active")
 
     st.divider()
-    q_head_l, q_head_r = st.columns([3, 1.5])
-    with q_head_l:
-        st.markdown("##### 🤔 4단계 소크라테스 문항 작성")
-        st.caption(f"부여될 도서 코드: `{next_bid}` (문항 코드 `{next_bid}-q1` ~ `q4`)")
-    with q_head_r:
-        if st.button("🤖 AI로 4단계 질문 초안 만들기", use_container_width=True, key="cms_btn_ai_draft"):
-            if not title.strip():
-                st.warning("먼저 도서명을 입력해 주세요.")
-            else:
-                pref = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
-                with st.spinner("교사 검토용 4단계 문항 초안을 생성하고 있어요..."):
-                    drafts, used_model = llm_client.generate_book_question_drafts(
-                        grade_name=grade["name"],
-                        title=title.strip(),
-                        author=author.strip(),
-                        theme=theme.strip(),
-                        focus=focus.strip(),
-                        context_for_ai=context_for_ai.strip(),
-                        preferred_provider=pref,
-                    )
-                for idx, d_txt in enumerate(drafts, start=1):
-                    st.session_state[f"cms_add_q{idx}"] = d_txt
-                st.session_state["cms_draft_notice"] = f"AI({used_model})가 4단계 초안을 채웠습니다. 아래 내용을 직접 검토·수정한 뒤 저장하세요."
-                st.rerun()
+    st.markdown("##### 🤔 4단계 소크라테스 문항 작성")
+    st.caption(f"부여될 도서 코드: `{next_bid}` (문항 코드 `{next_bid}-q1` ~ `q4`)")
+    if st.button("🤖 AI로 4단계 질문 초안 만들기", use_container_width=True, key="cms_btn_ai_draft"):
+        if not title.strip():
+            st.warning("먼저 도서명을 입력해 주세요.")
+        else:
+            pref = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
+            with st.spinner("교사 검토용 4단계 문항 초안을 생성하고 있어요..."):
+                drafts, used_model = llm_client.generate_book_question_drafts(
+                    grade_name=grade["name"],
+                    title=title.strip(),
+                    author=author.strip(),
+                    theme=theme.strip(),
+                    focus=focus.strip(),
+                    context_for_ai=context_for_ai.strip(),
+                    preferred_provider=pref,
+                )
+            for idx, d_txt in enumerate(drafts, start=1):
+                st.session_state[f"cms_add_q{idx}"] = d_txt
+            st.session_state["cms_draft_notice"] = f"AI({used_model})가 4단계 초안을 채웠습니다. 아래 내용을 직접 검토·수정한 뒤 저장하세요."
+            st.rerun()
 
     if st.session_state.get("cms_draft_notice"):
         st.info(st.session_state["cms_draft_notice"])
@@ -104,9 +101,10 @@ def _render_add_book(grades: list[dict], teacher_user_id: int) -> None:
     for idx, stg in enumerate(catalog.STAGES_ORDER, start=1):
         color = config.STAGE_COLOR.get(stg, "gray")
         st.markdown(f":{color}[**{idx}. {stg}**]")
-        q_val = st.text_input(
+        q_val = st.text_area(
             f"{idx}. {stg}",
             key=f"cms_add_q{idx}",
+            height=78,
             placeholder=f"{stg} 단계의 열린 질문을 입력하세요.",
             label_visibility="collapsed",
         )
@@ -227,7 +225,7 @@ def _render_edit_books(grades: list[dict], teacher_user_id: int) -> None:
         existing_qs = book.get("questions", [])
         for idx, stg in enumerate(catalog.STAGES_ORDER):
             cur_q = existing_qs[idx] if idx < len(existing_qs) else {"id": f"{bid}-q{idx + 1}", "stage": stg, "text": ""}
-            q_txt = st.text_input(f"{idx + 1}. {stg} ({cur_q['id']})", value=cur_q.get("text", ""))
+            q_txt = st.text_area(f"{idx + 1}. {stg} ({cur_q['id']})", value=cur_q.get("text", ""), height=78)
             e_q_list.append({"id": cur_q["id"], "stage": stg, "text": q_txt.strip()})
 
         save_btn = st.form_submit_button("💾 수정사항 저장하기", type="primary", use_container_width=True)
