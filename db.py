@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import config
 
 DB_PATH = config.DB_PATH
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _INITIALIZED_TARGETS: set[tuple[str, str, int]] = set()
 _INIT_LOCK = threading.Lock()
 
@@ -213,9 +213,23 @@ def _run_init_ddl() -> None:
                 updated_at     TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS diagnostic_results (
+                id             SERIAL PRIMARY KEY,
+                user_id        INTEGER NOT NULL REFERENCES users(id),
+                phase          TEXT NOT NULL DEFAULT 'pre',
+                school_level   TEXT NOT NULL DEFAULT 'middle',
+                score          INTEGER NOT NULL,
+                max_score      INTEGER NOT NULL DEFAULT 4,
+                assigned_level TEXT NOT NULL,
+                answers_json   TEXT NOT NULL DEFAULT '[]',
+                created_at     TEXT NOT NULL
+            )
+            """,
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'student'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS reading_level TEXT NOT NULL DEFAULT 'standard'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS pledge_agreed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS diagnostic_done INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS turn_no INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS reading_level TEXT NOT NULL DEFAULT 'standard'",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS model_name TEXT NOT NULL DEFAULT ''",
@@ -230,6 +244,7 @@ def _run_init_ddl() -> None:
             "ALTER TABLE chat_logs ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE reflections ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE custom_books ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE diagnostic_results ENABLE ROW LEVEL SECURITY",
         ]
         with get_conn() as conn:
             for stmt in pg_ddl:
@@ -312,11 +327,25 @@ def _run_init_ddl() -> None:
                     created_by     INTEGER,
                     updated_at     TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS diagnostic_results (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id        INTEGER NOT NULL,
+                    phase          TEXT NOT NULL DEFAULT 'pre',
+                    school_level   TEXT NOT NULL DEFAULT 'middle',
+                    score          INTEGER NOT NULL,
+                    max_score      INTEGER NOT NULL DEFAULT 4,
+                    assigned_level TEXT NOT NULL,
+                    answers_json   TEXT NOT NULL DEFAULT '[]',
+                    created_at     TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                );
                 """
             )
             _ensure_column_sqlite(conn, "users", "role", "TEXT NOT NULL DEFAULT 'student'")
             _ensure_column_sqlite(conn, "users", "reading_level", "TEXT NOT NULL DEFAULT 'standard'")
             _ensure_column_sqlite(conn, "users", "pledge_agreed", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column_sqlite(conn, "users", "diagnostic_done", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column_sqlite(conn, "chat_logs", "turn_no", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column_sqlite(conn, "chat_logs", "reading_level", "TEXT NOT NULL DEFAULT 'standard'")
             _ensure_column_sqlite(conn, "chat_logs", "model_name", "TEXT NOT NULL DEFAULT ''")
@@ -386,6 +415,7 @@ def verify_user(username: str, password: str) -> dict | None:
         "role": row["role"],
         "reading_level": row["reading_level"],
         "pledge_agreed": bool(row["pledge_agreed"]),
+        "diagnostic_done": bool(row["diagnostic_done"]),
     }
 
 
@@ -420,7 +450,7 @@ def get_user_by_session(token: str) -> dict | None:
         row = _exec(
             conn,
             """
-            SELECT u.id, u.username, u.nickname, u.role, u.reading_level, u.pledge_agreed, s.expires_at
+            SELECT u.id, u.username, u.nickname, u.role, u.reading_level, u.pledge_agreed, u.diagnostic_done, s.expires_at
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token = ?
@@ -439,6 +469,7 @@ def get_user_by_session(token: str) -> dict | None:
         "role": row["role"],
         "reading_level": row["reading_level"],
         "pledge_agreed": bool(row["pledge_agreed"]),
+        "diagnostic_done": bool(row["diagnostic_done"]),
     }
 
 
@@ -1129,3 +1160,120 @@ def delete_custom_book(book_id: str) -> None:
     """커스텀 도서를 삭제하거나 기본 도서 오버라이드를 원복한다."""
     with get_conn() as conn:
         _exec(conn, "DELETE FROM custom_books WHERE book_id = ?", (book_id.strip(),))
+
+
+# ---------- 8단계(고도화 1-②): 사전·사후 독해 진단 미니 테스트 ----------
+def has_any_answer(user_id: int) -> bool:
+    """학생이 1차 해석을 1건 이상 작성했는지 여부(기존 학습자 구분용)."""
+    with get_conn() as conn:
+        row = _exec(conn, "SELECT 1 AS ok FROM answers WHERE user_id = ? LIMIT 1", (user_id,)).fetchone()
+    return row is not None
+
+
+def mark_diagnostic_skipped(user_id: int) -> None:
+    """학생이 사전 진단을 건너뛰고 바로 시작할 때 완료 플래그를 기록한다."""
+    with get_conn() as conn:
+        _exec(conn, "UPDATE users SET diagnostic_done = 1 WHERE id = ?", (user_id,))
+
+
+def save_diagnostic_result(
+    *,
+    user_id: int,
+    phase: str,
+    school_level: str,
+    score: int,
+    max_score: int,
+    assigned_level: str,
+    answers_detail: list[dict],
+) -> int:
+    """사전/사후 독해 진단 결과를 저장하고 학생의 독해 수준(reading_level)을 자동 갱신한다."""
+    now = datetime.now().isoformat(timespec="seconds")
+    detail_json = json.dumps(answers_detail, ensure_ascii=False)
+    with get_conn() as conn:
+        rec_id = _insert_returning_id(
+            conn,
+            """
+            INSERT INTO diagnostic_results
+                (user_id, phase, school_level, score, max_score, assigned_level, answers_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, phase, school_level, int(score), int(max_score), assigned_level, detail_json, now),
+        )
+        _exec(
+            conn,
+            "UPDATE users SET reading_level = ?, diagnostic_done = 1 WHERE id = ?",
+            (assigned_level, user_id),
+        )
+    return rec_id
+
+
+def get_user_diagnostics(user_id: int) -> list[dict]:
+    """특정 학생의 사전·사후 독해 진단 이력을 시간순으로 반환한다."""
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT id, phase, school_level, score, max_score, assigned_level, answers_json, created_at
+            FROM diagnostic_results
+            WHERE user_id = ?
+            ORDER BY id ASC
+            """,
+            (user_id,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["answers"] = json.loads(item["answers_json"])
+        except Exception:
+            item["answers"] = []
+        out.append(item)
+    return out
+
+
+def get_latest_diagnostic_summary_by_user() -> dict[int, dict]:
+    """교사 대시보드용: 학생별 최신 진단 점수 요약 딕셔너리."""
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT d.user_id, d.phase, d.score, d.max_score, d.assigned_level, d.created_at
+            FROM diagnostic_results d
+            INNER JOIN (
+                SELECT user_id, MAX(id) AS max_id
+                FROM diagnostic_results
+                GROUP BY user_id
+            ) latest ON d.id = latest.max_id
+            """,
+        ).fetchall()
+    return {int(r["user_id"]): dict(r) for r in rows}
+
+
+def export_anonymized_diagnostics() -> list[dict]:
+    """연구 분석용 익명 사전·사후 독해 진단 결과 CSV 데이터를 반환한다."""
+    anon_map = get_anon_code_map()
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT d.id, d.user_id, d.phase, d.school_level, d.score, d.max_score,
+                   d.assigned_level, d.created_at
+            FROM diagnostic_results d
+            JOIN users u ON u.id = d.user_id
+            WHERE u.role = 'student'
+            ORDER BY d.user_id ASC, d.id ASC
+            """,
+        ).fetchall()
+    return [
+        {
+            "record_id": r["id"],
+            "anon_id": anon_map.get(r["user_id"], f"S{r['user_id']:03d}"),
+            "phase": r["phase"],
+            "school_level": r["school_level"],
+            "score": r["score"],
+            "max_score": r["max_score"],
+            "assigned_level": r["assigned_level"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]

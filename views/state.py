@@ -4,7 +4,7 @@ import streamlit as st
 import config
 import db
 
-VALID_PAGES = {"grades", "books", "book", "question", "chat", "reflection", "teacher"}
+VALID_PAGES = {"grades", "books", "book", "question", "chat", "reflection", "teacher", "diagnostic"}
 
 
 def init_session_state() -> None:

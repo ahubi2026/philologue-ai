@@ -306,12 +306,19 @@ def show_dashboard() -> None:
         if not students:
             st.info("아직 가입한 학생 계정이 없습니다.")
         else:
+            diag_map = db.get_latest_diagnostic_summary_by_user()
             table_rows = [
                 {
                     "익명번호": s["anon_id"],
                     "별명": s["nickname"],
                     "아이디": s["username"],
                     "독해 수준": config.READING_LEVELS.get(s["reading_level"], s["reading_level"]),
+                    "진단 점수": (
+                        f"{'사전' if diag_map[s['id']]['phase']=='pre' else '사후'} "
+                        f"{diag_map[s['id']]['score']}/{diag_map[s['id']]['max_score']}"
+                        if s["id"] in diag_map
+                        else "미응시"
+                    ),
                     "약속 동의": "완료" if s["pledge_agreed"] else "미완료",
                     "1차 작성(문항)": s["answered_q"],
                     "AI 대화(턴)": s["user_turns"],
@@ -748,6 +755,13 @@ def show_dashboard() -> None:
                     "ai_code_Q1_Q5_QX_QR", "student_code_E0_E3", "coder_memo",
                 ],
                 "AI 질문 1개 + 직후 학생 응답 1개 페어링 시트 (Q1~Q5/QX/QR, E0~E3 빈 코딩 열 포함)",
+            ),
+            (
+                "5) 사전·사후 독해 진단 결과 (diagnostics)",
+                f"philologue_diagnostics_{stamp}.csv",
+                db.export_anonymized_diagnostics(),
+                ["record_id", "anon_id", "phase", "school_level", "score", "max_score", "assigned_level", "created_at"],
+                "QAR 4문항 사전·사후 독해 수준 진단 점수 및 자동 배정 수준 기록",
             ),
         ]
 

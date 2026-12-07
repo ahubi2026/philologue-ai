@@ -17,7 +17,7 @@ import streamlit as st
 import config
 import db
 import llm_client
-from views import auth, library, reflection, socratic_chat, teacher, writing
+from views import auth, diagnostic, library, reflection, socratic_chat, teacher, writing
 from views.state import go, init_session_state, logout_session, restore_session_from_url
 
 st.set_page_config(page_title="필로로그 AI", page_icon="📖", layout="wide")
@@ -36,6 +36,10 @@ def show_sidebar() -> None:
 
         if st.button("🏠 처음으로(학년 선택)", use_container_width=True):
             go("grades", grade_id=None, book_id=None, question_id=None)
+            st.rerun()
+
+        if st.button("🧭 독해 수준 진단 (사전/사후)", use_container_width=True):
+            go("diagnostic", grade_id=None, book_id=None, question_id=None)
             st.rerun()
 
         st.divider()
@@ -86,6 +90,7 @@ PAGES = {
     "chat": socratic_chat.show_chat,
     "reflection": reflection.show_reflection,
     "teacher": teacher.show_dashboard,
+    "diagnostic": diagnostic.show_diagnostic,
 }
 
 
@@ -102,6 +107,16 @@ def main() -> None:
     show_sidebar()
     if user.get("role") != "teacher" and not user.get("pledge_agreed", False):
         auth.show_pledge()
+        return
+
+    # 신규 학생(아직 1차 해석이 없고 진단 미완료)은 0단계 약속 직후 3분 사전 진단 안내
+    if (
+        user.get("role") == "student"
+        and not user.get("diagnostic_done", False)
+        and st.session_state.page != "diagnostic"
+        and not db.has_any_answer(user["id"])
+    ):
+        diagnostic.show_diagnostic()
         return
 
     default_page = teacher.show_dashboard if user.get("role") == "teacher" else library.show_grades
