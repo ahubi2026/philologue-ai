@@ -273,29 +273,35 @@ def show_dashboard() -> None:
     st.caption(f"학생 활동 감독 · 독해 수준 조정 · AI 오류 점검 · 연구용 익명 데이터 추출  |  저장소: **{db.get_db_status_label()}**")
 
     students = db.list_students_with_stats()
-    flagged_logs = db.get_flagged_chat_logs()
-    discussions = db.get_latest_discussion_questions()
+    total_flagged = sum(s["flagged_cnt"] for s in students)
 
-    # 상단 요약 지표
+    # 상단 요약 지표 (1회 집계 쿼리만으로 즉시 표시)
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("참여 학생", f"{len(students)}명")
     m2.metric("1차 작성 문항", f"{sum(s['answered_q'] for s in students)}건")
     m3.metric("AI 대화 턴", f"{sum(s['user_turns'] for s in students)}턴")
-    m4.metric("성찰 완료 / 오류 표시", f"{sum(s['reflected_q'] for s in students)}건 / {len(flagged_logs)}건")
+    m4.metric("성찰 완료 / 오류 표시", f"{sum(s['reflected_q'] for s in students)}건 / {total_flagged}건")
 
-    tab_students, tab_review, tab_compare, tab_audit, tab_cms, tab_export = st.tabs(
-        [
-            "👥 학생·수준 관리",
-            "🔎 학생 사고 과정 열람",
-            "📈 학생 비교·통계 분석",
-            "📌 오류 점검 · 토론 질문",
-            "📚 도서·문항 관리",
-            "📊 연구용 CSV 내보내기",
-        ]
+    TAB_NAMES = [
+        "👥 학생·수준 관리",
+        "🔎 학생 사고 과정 열람",
+        "📈 학생 비교·통계 분석",
+        "📌 오류 점검 · 토론 질문",
+        "📚 도서·문항 관리",
+        "📊 연구용 CSV 내보내기",
+    ]
+    # 선택한 탭 1개만 DB 조회·렌더링하도록 지연 로딩 적용 (클라우드 응답 속도 대폭 향상)
+    active_tab = st.radio(
+        "대시보드 메뉴",
+        options=TAB_NAMES,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="teacher_active_tab",
     )
+    st.divider()
 
     # ---------- 탭 1: 학생 현황 및 독해 수준 관리 ----------
-    with tab_students:
+    if active_tab == TAB_NAMES[0]:
         st.subheader("참여 학생 현황")
         if not students:
             st.info("아직 가입한 학생 계정이 없습니다.")
@@ -343,7 +349,7 @@ def show_dashboard() -> None:
                     st.rerun()
 
     # ---------- 탭 2: 학생별 사고 과정(1차 생각 → AI 대화 → 최종 판단) 열람 ----------
-    with tab_review:
+    elif active_tab == TAB_NAMES[1]:
         st.subheader("학생별 사고 변화 열람 (1차 해석 → AI 문답 → 최종 판단)")
         if not students:
             st.info("열람할 학생 기록이 없습니다.")
@@ -409,7 +415,7 @@ def show_dashboard() -> None:
                             st.caption(row["created_at"].replace("T", " "))
 
     # ---------- 탭 3: 학생 비교·통계 분석 ----------
-    with tab_compare:
+    elif active_tab == TAB_NAMES[2]:
         st.subheader("📈 참여 학생 비교·통계 분석")
         st.caption("선택한 학생들의 1차 해석→AI 대화→최종 판단 변화량, 학교급·사고 단계별 분포, 동일 문항 1:1 비교를 수행합니다.")
 
@@ -656,7 +662,9 @@ def show_dashboard() -> None:
                                         st.success(f"💬 {rec['discussion_question']}")
 
     # ---------- 탭 4: AI 오류 점검 & 공동체 토론 질문 모아보기 ----------
-    with tab_audit:
+    elif active_tab == TAB_NAMES[3]:
+        flagged_logs = db.get_flagged_chat_logs()
+        discussions = db.get_latest_discussion_questions()
         st.subheader("📌 학생이 표시한 AI 오류·환각 의심 로그")
         st.caption("교사가 원문과 대조해 AI 오독 여부를 최종 검증하고 프롬프트/맥락을 보완하는 영역입니다.")
         if not flagged_logs:
@@ -695,11 +703,11 @@ def show_dashboard() -> None:
                     )
 
     # ---------- 탭 5: 교사용 도서·문항 관리 (CMS) ----------
-    with tab_cms:
+    elif active_tab == TAB_NAMES[4]:
         cms.show_book_manager()
 
     # ---------- 탭 6: 연구용 익명 CSV 다운로드 ----------
-    with tab_export:
+    elif active_tab == TAB_NAMES[5]:
         st.subheader("📊 연구 분석용 익명 데이터 내보내기")
         st.info(
             "모든 파일은 **학생 계정(`role='student'`)만 포함**하며, 아이디와 별명을 제거하고 "

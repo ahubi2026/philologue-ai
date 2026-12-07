@@ -18,7 +18,8 @@ from datetime import datetime, timedelta
 import config
 
 DB_PATH = config.DB_PATH
-_INITIALIZED_TARGETS: set[tuple[str, str]] = set()
+_SCHEMA_VERSION = 2
+_INITIALIZED_TARGETS: set[tuple[str, str, int]] = set()
 _INIT_LOCK = threading.Lock()
 
 
@@ -120,7 +121,7 @@ def _ensure_column_sqlite(conn: sqlite3.Connection, table: str, column: str, col
 
 def init_db(force: bool = False) -> None:
     """앱 최초 실행 시 테이블을 생성하고 스키마 마이그레이션을 수행한다."""
-    target_key = (get_db_backend(), _normalized_pg_url() if is_postgres() else str(DB_PATH))
+    target_key = (get_db_backend(), _normalized_pg_url() if is_postgres() else str(DB_PATH), _SCHEMA_VERSION)
     if not force and target_key in _INITIALIZED_TARGETS:
         return
 
@@ -912,15 +913,16 @@ def export_anonymized_datasets() -> dict[str, list[dict]]:
 
 
 def get_comparison_records(user_ids: list[int] | None = None) -> list[dict]:
-    """학생 간 비교 분석용 문항별 통합 레코드(최신 1차 해석 + 대화 턴 + 최신 성찰)를 반환한다."""
+    """학생 간 비교 분석용 문항별 통합 레코드를 벌크 쿼리(총 4회)로 초고속 조회한다."""
     anon_map = get_anon_code_map()
     with get_conn() as conn:
         if user_ids:
             placeholders = ",".join("?" for _ in user_ids)
+            u_params = tuple(user_ids)
             user_rows = _exec(
                 conn,
                 f"SELECT id, username, nickname, reading_level FROM users WHERE id IN ({placeholders}) ORDER BY id ASC",
-                tuple(user_ids),
+                u_params,
             ).fetchall()
         else:
             user_rows = _exec(
@@ -928,69 +930,105 @@ def get_comparison_records(user_ids: list[int] | None = None) -> list[dict]:
                 "SELECT id, username, nickname, reading_level FROM users WHERE role = 'student' ORDER BY id ASC",
             ).fetchall()
 
-        records: list[dict] = []
-        for u in user_rows:
-            uid = u["id"]
-            q_rows = _exec(
-                conn,
-                """
-                SELECT DISTINCT sub.book_id, sub.question_id FROM (
-                    SELECT book_id, question_id FROM answers WHERE user_id = ?
-                    UNION
-                    SELECT book_id, question_id FROM reflections WHERE user_id = ? AND question_id != ''
-                ) AS sub
-                ORDER BY sub.book_id ASC, sub.question_id ASC
-                """,
-                (uid, uid),
-            ).fetchall()
+        if not user_rows:
+            return []
 
-            for qr in q_rows:
-                bid, qid = qr["book_id"], qr["question_id"]
-                ans = _exec(
-                    conn,
-                    "SELECT answer, created_at FROM answers WHERE user_id = ? AND question_id = ? ORDER BY id DESC LIMIT 1",
-                    (uid, qid),
-                ).fetchone()
-                ref = _exec(
-                    conn,
-                    """
-                    SELECT content, changed_mind, discussion_question, created_at
-                    FROM reflections WHERE user_id = ? AND question_id = ? ORDER BY id DESC LIMIT 1
-                    """,
-                    (uid, qid),
-                ).fetchone()
-                chat_stat = _exec(
-                    conn,
-                    """
-                    SELECT
-                        SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_turns,
-                        SUM(CASE WHEN flagged_error = 1 THEN 1 ELSE 0 END) AS flagged_cnt
-                    FROM chat_logs WHERE user_id = ? AND question_id = ?
-                    """,
-                    (uid, qid),
-                ).fetchone()
+        uids = [int(u["id"]) for u in user_rows]
+        u_map = {int(u["id"]): u for u in user_rows}
+        ph = ",".join("?" for _ in uids)
+        uid_params = tuple(uids)
 
-                ans_text = ans["answer"] if ans else ""
-                ref_text = ref["content"] if ref else ""
-                records.append(
-                    {
-                        "user_id": uid,
-                        "anon_id": anon_map.get(uid, f"S{uid:03d}"),
-                        "username": u["username"],
-                        "nickname": u["nickname"],
-                        "reading_level": u["reading_level"],
-                        "book_id": bid,
-                        "question_id": qid,
-                        "answer": ans_text,
-                        "answer_len": len(ans_text),
-                        "user_turns": int(chat_stat["user_turns"] or 0) if chat_stat else 0,
-                        "flagged_cnt": int(chat_stat["flagged_cnt"] or 0) if chat_stat else 0,
-                        "final_judgment": ref_text,
-                        "final_len": len(ref_text),
-                        "changed_mind": ref["changed_mind"] if ref else "",
-                        "discussion_question": ref["discussion_question"] if ref else "",
-                    }
-                )
+        # 1) 최신 1차 해석 벌크 조회
+        ans_rows = _exec(
+            conn,
+            f"""
+            SELECT a.user_id, a.book_id, a.question_id, a.answer
+            FROM answers a
+            INNER JOIN (
+                SELECT user_id, question_id, MAX(id) AS max_id
+                FROM answers
+                WHERE user_id IN ({ph})
+                GROUP BY user_id, question_id
+            ) latest ON a.id = latest.max_id
+            """,
+            uid_params,
+        ).fetchall()
+
+        # 2) 최신 성찰일지 벌크 조회
+        ref_rows = _exec(
+            conn,
+            f"""
+            SELECT r.user_id, r.book_id, r.question_id, r.content, r.changed_mind, r.discussion_question
+            FROM reflections r
+            INNER JOIN (
+                SELECT user_id, question_id, MAX(id) AS max_id
+                FROM reflections
+                WHERE user_id IN ({ph}) AND question_id != ''
+                GROUP BY user_id, question_id
+            ) latest ON r.id = latest.max_id
+            """,
+            uid_params,
+        ).fetchall()
+
+        # 3) 문항별 대화 턴 & 오류 점검 수 벌크 집계
+        chat_rows = _exec(
+            conn,
+            f"""
+            SELECT
+                user_id,
+                question_id,
+                SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_turns,
+                SUM(CASE WHEN flagged_error = 1 THEN 1 ELSE 0 END) AS flagged_cnt
+            FROM chat_logs
+            WHERE user_id IN ({ph})
+            GROUP BY user_id, question_id
+            """,
+            uid_params,
+        ).fetchall()
+
+    ans_map: dict[tuple[int, str], dict] = {}
+    book_map: dict[tuple[int, str], str] = {}
+    for r in ans_rows:
+        key = (int(r["user_id"]), r["question_id"])
+        ans_map[key] = dict(r)
+        book_map[key] = r["book_id"]
+
+    ref_map: dict[tuple[int, str], dict] = {}
+    for r in ref_rows:
+        key = (int(r["user_id"]), r["question_id"])
+        ref_map[key] = dict(r)
+        book_map.setdefault(key, r["book_id"])
+
+    chat_map = {(int(r["user_id"]), r["question_id"]): dict(r) for r in chat_rows}
+
+    all_keys = sorted(book_map.keys(), key=lambda k: (k[0], book_map[k], k[1]))
+    records: list[dict] = []
+    for uid, qid in all_keys:
+        u = u_map[uid]
+        ans = ans_map.get((uid, qid))
+        ref = ref_map.get((uid, qid))
+        cstat = chat_map.get((uid, qid))
+        ans_text = ans["answer"] if ans else ""
+        ref_text = ref["content"] if ref else ""
+        records.append(
+            {
+                "user_id": uid,
+                "anon_id": anon_map.get(uid, f"S{uid:03d}"),
+                "username": u["username"],
+                "nickname": u["nickname"],
+                "reading_level": u["reading_level"],
+                "book_id": book_map[(uid, qid)],
+                "question_id": qid,
+                "answer": ans_text,
+                "answer_len": len(ans_text),
+                "user_turns": int(cstat["user_turns"] or 0) if cstat else 0,
+                "flagged_cnt": int(cstat["flagged_cnt"] or 0) if cstat else 0,
+                "final_judgment": ref_text,
+                "final_len": len(ref_text),
+                "changed_mind": ref["changed_mind"] if ref else "",
+                "discussion_question": ref["discussion_question"] if ref else "",
+            }
+        )
     return records
 
 
