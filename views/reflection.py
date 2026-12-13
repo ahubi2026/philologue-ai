@@ -22,7 +22,8 @@ def show_reflection() -> None:
         st.rerun()
 
     user_id = st.session_state.user["id"]
-    latest_answer = db.get_latest_answer(user_id, q["id"])
+    baseline_answer = db.get_baseline_answer(user_id, q["id"])
+    latest_answer = baseline_answer or db.get_latest_answer(user_id, q["id"])
     if latest_answer is None:
         st.warning("성찰일지를 쓰기 전에 먼저 1차 생각을 저장해 주세요.")
         go("question", question_id=q["id"])
@@ -50,7 +51,9 @@ def show_reflection() -> None:
 
     # 1. 비교 영역: 처음 생각 vs AI 대화 기록
     with st.container(border=True):
-        st.markdown("##### 1) 처음에 내가 썼던 1차 생각")
+        st.markdown("##### 1) 처음에 내가 썼던 1차 생각 (원본)")
+        if latest_answer.get("evidence_quote"):
+            st.caption(f"📖 내가 찾은 원문 근거: {latest_answer['evidence_quote']}")
         st.write(latest_answer["answer"])
         st.caption(f"작성 시각: {latest_answer['created_at'].replace('T', ' ')}")
 
@@ -135,16 +138,22 @@ def show_reflection() -> None:
         if latest_ref["discussion_question"]:
             st.success(f"💬 **공동체 토론에 가져갈 내 질문:** {latest_ref['discussion_question']}")
 
-        # 이 책 전체 성찰 완료 여부 체크
-        reflected_ids = db.get_reflected_question_ids(user_id, book["id"])
+        # 이 책 전체 성찰 완료 여부 체크 (기본 4문항 기준)
+        base_qids = {x["id"] for x in book["questions"]}
+        reflected_ids = db.get_reflected_question_ids(user_id, book["id"]) & base_qids
         if len(reflected_ids) >= len(book["questions"]):
             st.balloons()
-            st.success(f"🎉 『{book['title']}』의 모든 생각해볼 문제(4/4) 성찰을 완료했어요! 이제 친구들과 토론을 나눠 보세요.")
+            st.success(f"🎉 『{book['title']}』의 모든 생각해볼 문제(4/4) 성찰을 완료했어요! 이제 탐구공동체 보드에서 친구들과 토론을 나눠 보세요.")
+
+        if st.button("🗣️ 학급 탐구공동체 보드에서 친구 질문 보기 →", use_container_width=True):
+            go("community", book_id=book["id"])
+            st.rerun()
 
     st.divider()
     ids = [x["id"] for x in book["questions"]]
-    idx = ids.index(q["id"])
-    if idx + 1 < len(ids):
-        if st.button("다음 문제로 →", use_container_width=True):
-            go("question", question_id=ids[idx + 1])
-            st.rerun()
+    if q["id"] in ids:
+        idx = ids.index(q["id"])
+        if idx + 1 < len(ids):
+            if st.button("다음 문제로 →", use_container_width=True):
+                go("question", question_id=ids[idx + 1])
+                st.rerun()

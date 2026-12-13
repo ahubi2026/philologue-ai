@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import config
 
 DB_PATH = config.DB_PATH
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _INITIALIZED_TARGETS: set[tuple[str, str, int]] = set()
 _INIT_LOCK = threading.Lock()
 
@@ -227,14 +227,55 @@ def _run_init_ddl() -> None:
                 created_at     TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS student_questions (
+                id            SERIAL PRIMARY KEY,
+                user_id       INTEGER NOT NULL REFERENCES users(id),
+                book_id       TEXT NOT NULL,
+                q_type        TEXT NOT NULL DEFAULT 'inquiry',
+                question_text TEXT NOT NULL,
+                created_at    TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS community_votes (
+                id            SERIAL PRIMARY KEY,
+                reflection_id INTEGER NOT NULL REFERENCES reflections(id),
+                user_id       INTEGER NOT NULL REFERENCES users(id),
+                created_at    TEXT NOT NULL,
+                UNIQUE (reflection_id, user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS community_comments (
+                id            SERIAL PRIMARY KEY,
+                reflection_id INTEGER NOT NULL REFERENCES reflections(id),
+                user_id       INTEGER NOT NULL REFERENCES users(id),
+                response_type TEXT NOT NULL DEFAULT 'agree',
+                content       TEXT NOT NULL,
+                created_at    TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key        TEXT PRIMARY KEY,
+                value      TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """,
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'student'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS reading_level TEXT NOT NULL DEFAULT 'standard'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS pledge_agreed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS diagnostic_done INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE answers ADD COLUMN IF NOT EXISTS evidence_quote TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE answers ADD COLUMN IF NOT EXISTS is_baseline INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS turn_no INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS reading_level TEXT NOT NULL DEFAULT 'standard'",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS model_name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS flagged_error INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS error_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS error_note TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE chat_logs ADD COLUMN IF NOT EXISTS prompt_version TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS question_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS changed_mind TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE reflections ADD COLUMN IF NOT EXISTS discussion_question TEXT NOT NULL DEFAULT ''",
@@ -247,6 +288,10 @@ def _run_init_ddl() -> None:
             "ALTER TABLE reflections ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE custom_books ENABLE ROW LEVEL SECURITY",
             "ALTER TABLE diagnostic_results ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE student_questions ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE community_votes ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE community_comments ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY",
         ]
         with get_conn() as conn:
             for stmt in pg_ddl:
@@ -343,16 +388,58 @@ def _run_init_ddl() -> None:
                     created_at     TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES users(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS student_questions (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id       INTEGER NOT NULL,
+                    book_id       TEXT NOT NULL,
+                    q_type        TEXT NOT NULL DEFAULT 'inquiry',
+                    question_text TEXT NOT NULL,
+                    created_at    TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS community_votes (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reflection_id INTEGER NOT NULL,
+                    user_id       INTEGER NOT NULL,
+                    created_at    TEXT NOT NULL,
+                    UNIQUE (reflection_id, user_id),
+                    FOREIGN KEY (reflection_id) REFERENCES reflections(id),
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS community_comments (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reflection_id INTEGER NOT NULL,
+                    user_id       INTEGER NOT NULL,
+                    response_type TEXT NOT NULL DEFAULT 'agree',
+                    content       TEXT NOT NULL,
+                    created_at    TEXT NOT NULL,
+                    FOREIGN KEY (reflection_id) REFERENCES reflections(id),
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key        TEXT PRIMARY KEY,
+                    value      TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             _ensure_column_sqlite(conn, "users", "role", "TEXT NOT NULL DEFAULT 'student'")
             _ensure_column_sqlite(conn, "users", "reading_level", "TEXT NOT NULL DEFAULT 'standard'")
             _ensure_column_sqlite(conn, "users", "pledge_agreed", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column_sqlite(conn, "users", "diagnostic_done", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column_sqlite(conn, "answers", "evidence_quote", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column_sqlite(conn, "answers", "is_baseline", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column_sqlite(conn, "chat_logs", "turn_no", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column_sqlite(conn, "chat_logs", "reading_level", "TEXT NOT NULL DEFAULT 'standard'")
             _ensure_column_sqlite(conn, "chat_logs", "model_name", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "chat_logs", "flagged_error", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column_sqlite(conn, "chat_logs", "error_type", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column_sqlite(conn, "chat_logs", "error_note", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column_sqlite(conn, "chat_logs", "prompt_version", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "reflections", "question_id", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "reflections", "changed_mind", "TEXT NOT NULL DEFAULT ''")
             _ensure_column_sqlite(conn, "reflections", "discussion_question", "TEXT NOT NULL DEFAULT ''")
@@ -538,26 +625,87 @@ def update_reading_level(user_id: int, reading_level: str) -> None:
         _exec(conn, "UPDATE users SET reading_level = ? WHERE id = ?", (reading_level, user_id))
 
 
-# ---------- 4단계: 문항별 답변 ----------
-def save_answer(user_id: int, book_id: str, question_id: str, answer: str) -> None:
-    """답변을 저장한다. 고칠 때마다 새 행으로 쌓아 수정 이력을 연구 자료로 남긴다."""
+# ---------- 4단계: 문항별 답변 (원문 근거 인용 + 1차 해석 원본 잠금 지원) ----------
+def save_answer(
+    user_id: int,
+    book_id: str,
+    question_id: str,
+    answer: str,
+    evidence_quote: str = "",
+) -> int:
+    """1차 해석과 원문 근거 인용을 저장한다. 고칠 때마다 새 행으로 쌓아 수정 이력을 보존한다."""
     with get_conn() as conn:
-        _exec(
+        return _insert_returning_id(
             conn,
-            "INSERT INTO answers (user_id, book_id, question_id, answer, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, book_id, question_id, answer.strip(), datetime.now().isoformat(timespec="seconds")),
+            """
+            INSERT INTO answers (user_id, book_id, question_id, answer, evidence_quote, is_baseline, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                user_id,
+                book_id,
+                question_id,
+                answer.strip(),
+                evidence_quote.strip(),
+                datetime.now().isoformat(timespec="seconds"),
+            ),
         )
 
 
 def get_latest_answer(user_id: int, question_id: str) -> dict | None:
-    """가장 최근에 저장한 답변(dict) 또는 None."""
+    """가장 최근에 저장한 1차 해석(dict) 또는 None."""
     with get_conn() as conn:
         row = _exec(
             conn,
-            "SELECT answer, created_at FROM answers WHERE user_id = ? AND question_id = ? ORDER BY id DESC LIMIT 1",
+            """
+            SELECT id, answer, evidence_quote, is_baseline, created_at
+            FROM answers
+            WHERE user_id = ? AND question_id = ?
+            ORDER BY id DESC LIMIT 1
+            """,
             (user_id, question_id),
         ).fetchone()
     return dict(row) if row else None
+
+
+def get_baseline_answer(user_id: int, question_id: str) -> dict | None:
+    """AI 대화 시작 시점에 잠긴 1차 해석 원본(Baseline)을 반환한다. 잠긴 행이 없으면 None."""
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            """
+            SELECT id, answer, evidence_quote, is_baseline, created_at
+            FROM answers
+            WHERE user_id = ? AND question_id = ? AND is_baseline = 1
+            ORDER BY id ASC LIMIT 1
+            """,
+            (user_id, question_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def lock_baseline_answer(user_id: int, question_id: str) -> dict | None:
+    """첫 AI 문답 진입 시 최신 1차 해석을 변경 불가 원본 기준선(is_baseline=1)으로 잠근다."""
+    existing = get_baseline_answer(user_id, question_id)
+    if existing is not None:
+        return existing
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            """
+            SELECT id, answer, evidence_quote, is_baseline, created_at
+            FROM answers
+            WHERE user_id = ? AND question_id = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, question_id),
+        ).fetchone()
+        if row is None:
+            return None
+        _exec(conn, "UPDATE answers SET is_baseline = 1 WHERE id = ?", (row["id"],))
+        item = dict(row)
+        item["is_baseline"] = 1
+        return item
 
 
 def get_answered_question_ids(user_id: int, book_id: str) -> set[str]:
@@ -571,7 +719,7 @@ def get_answered_question_ids(user_id: int, book_id: str) -> set[str]:
     return {r["question_id"] for r in rows}
 
 
-# ---------- 5단계: 소크라테스 AI 대화 로그 ----------
+# ---------- 5단계: 소크라테스 AI 대화 로그 (메타 독자 비평 · 프롬프트 버전 포함) ----------
 def save_chat_message(
     user_id: int,
     book_id: str,
@@ -581,6 +729,7 @@ def save_chat_message(
     turn_no: int = 0,
     reading_level: str = "standard",
     model_name: str = "",
+    prompt_version: str = "",
 ) -> int:
     """대화 메시지 1건을 연구용 로그로 저장하고 생성된 행 id를 돌려준다."""
     with get_conn() as conn:
@@ -588,8 +737,8 @@ def save_chat_message(
             conn,
             """
             INSERT INTO chat_logs
-                (user_id, book_id, question_id, role, content, turn_no, reading_level, model_name, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (user_id, book_id, question_id, role, content, turn_no, reading_level, model_name, prompt_version, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -600,6 +749,7 @@ def save_chat_message(
                 turn_no,
                 reading_level,
                 model_name,
+                prompt_version,
                 datetime.now().isoformat(timespec="seconds"),
             ),
         )
@@ -611,7 +761,8 @@ def get_chat_logs(user_id: int, question_id: str) -> list[dict]:
         rows = _exec(
             conn,
             """
-            SELECT id, role, content, turn_no, reading_level, model_name, flagged_error, created_at
+            SELECT id, role, content, turn_no, reading_level, model_name,
+                   flagged_error, error_type, error_note, prompt_version, created_at
             FROM chat_logs
             WHERE user_id = ? AND question_id = ?
             ORDER BY id ASC
@@ -668,6 +819,50 @@ def toggle_flag_error(log_id: int, user_id: int) -> bool:
             (new_val, log_id, user_id),
         )
         return bool(new_val)
+
+
+def save_error_critique(log_id: int, user_id: int, error_type: str, error_note: str) -> bool:
+    """허준행(2025)·한혜경(2025) 메타 독자 검증: AI 응답에 대한 오류 유형과 원문 근거 비평을 저장한다."""
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            "SELECT id FROM chat_logs WHERE id = ? AND user_id = ? AND role = 'assistant'",
+            (log_id, user_id),
+        ).fetchone()
+        if row is None:
+            return False
+        _exec(
+            conn,
+            """
+            UPDATE chat_logs
+            SET flagged_error = 1, error_type = ?, error_note = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (error_type.strip(), error_note.strip(), log_id, user_id),
+        )
+        return True
+
+
+def clear_error_critique(log_id: int, user_id: int) -> bool:
+    """저장된 메타 독자 AI 오류 비평을 취소한다."""
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            "SELECT id FROM chat_logs WHERE id = ? AND user_id = ? AND role = 'assistant'",
+            (log_id, user_id),
+        ).fetchone()
+        if row is None:
+            return False
+        _exec(
+            conn,
+            """
+            UPDATE chat_logs
+            SET flagged_error = 0, error_type = '', error_note = ''
+            WHERE id = ? AND user_id = ?
+            """,
+            (log_id, user_id),
+        )
+        return True
 
 
 def get_chatted_question_ids(user_id: int, book_id: str) -> set[str]:
@@ -813,7 +1008,12 @@ def get_answer_history(user_id: int, question_id: str) -> list[dict]:
     with get_conn() as conn:
         rows = _exec(
             conn,
-            "SELECT id, answer, created_at FROM answers WHERE user_id = ? AND question_id = ? ORDER BY id ASC",
+            """
+            SELECT id, answer, evidence_quote, is_baseline, created_at
+            FROM answers
+            WHERE user_id = ? AND question_id = ?
+            ORDER BY id ASC
+            """,
             (user_id, question_id),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -836,14 +1036,15 @@ def get_reflection_history(user_id: int, question_id: str) -> list[dict]:
 
 
 def get_flagged_chat_logs() -> list[dict]:
-    """학생들이 '책과 다른 내용'으로 표시한 AI 응답 로그 전체를 반환한다."""
+    """학생들이 '책과 다른 내용·아첨·비약' 등으로 표시한 AI 응답 로그 전체를 반환한다."""
     anon_map = get_anon_code_map()
     with get_conn() as conn:
         rows = _exec(
             conn,
             """
             SELECT c.id, c.user_id, u.nickname, c.book_id, c.question_id, c.turn_no,
-                   c.reading_level, c.model_name, c.content, c.created_at
+                   c.reading_level, c.model_name, c.error_type, c.error_note, c.prompt_version,
+                   c.content, c.created_at
             FROM chat_logs c
             JOIN users u ON u.id = c.user_id
             WHERE c.flagged_error = 1
@@ -884,14 +1085,22 @@ def get_latest_discussion_questions(book_id: str | None = None) -> list[dict]:
     return out
 
 
-def export_anonymized_datasets() -> dict[str, list[dict]]:
+def export_anonymized_datasets(mask_pii: bool = False) -> dict[str, list[dict]]:
     """연구 분석용 익명 데이터셋(학생 role='student' 대상, 실명·아이디·별명 완전 제거)을 반환한다."""
+    import pii_guard
+
+    def _clean(text: str) -> str:
+        if not text:
+            return ""
+        return pii_guard.mask_pii(text) if mask_pii else text
+
     anon_map = get_anon_code_map()
     with get_conn() as conn:
         answers_rows = _exec(
             conn,
             """
-            SELECT a.id, a.user_id, u.reading_level, a.book_id, a.question_id, a.answer, a.created_at
+            SELECT a.id, a.user_id, u.reading_level, a.book_id, a.question_id,
+                   a.answer, a.evidence_quote, a.is_baseline, a.created_at
             FROM answers a
             JOIN users u ON u.id = a.user_id
             WHERE u.role = 'student'
@@ -903,7 +1112,8 @@ def export_anonymized_datasets() -> dict[str, list[dict]]:
             conn,
             """
             SELECT c.id, c.user_id, c.book_id, c.question_id, c.turn_no, c.role,
-                   c.reading_level, c.model_name, c.flagged_error, c.content, c.created_at
+                   c.reading_level, c.model_name, c.flagged_error, c.error_type,
+                   c.error_note, c.prompt_version, c.content, c.created_at
             FROM chat_logs c
             JOIN users u ON u.id = c.user_id
             WHERE u.role = 'student'
@@ -930,8 +1140,10 @@ def export_anonymized_datasets() -> dict[str, list[dict]]:
             "reading_level": r["reading_level"],
             "book_id": r["book_id"],
             "question_id": r["question_id"],
+            "is_baseline": r["is_baseline"],
             "char_len": len(r["answer"]),
-            "answer": r["answer"],
+            "evidence_quote": _clean(r["evidence_quote"]),
+            "answer": _clean(r["answer"]),
             "created_at": r["created_at"],
         }
         for r in answers_rows
@@ -947,8 +1159,11 @@ def export_anonymized_datasets() -> dict[str, list[dict]]:
             "role": r["role"],
             "reading_level": r["reading_level"],
             "model_name": r["model_name"],
+            "prompt_version": r["prompt_version"],
             "flagged_error": r["flagged_error"],
-            "content": r["content"],
+            "error_type": r["error_type"],
+            "error_note": _clean(r["error_note"]),
+            "content": _clean(r["content"]),
             "created_at": r["created_at"],
         }
         for r in chat_rows
@@ -963,8 +1178,8 @@ def export_anonymized_datasets() -> dict[str, list[dict]]:
             "question_id": r["question_id"],
             "changed_mind": r["changed_mind"],
             "char_len": len(r["content"]),
-            "final_judgment": r["content"],
-            "discussion_question": r["discussion_question"],
+            "final_judgment": _clean(r["content"]),
+            "discussion_question": _clean(r["discussion_question"]),
             "created_at": r["created_at"],
         }
         for r in ref_rows
@@ -1345,3 +1560,261 @@ def export_anonymized_diagnostics() -> list[dict]:
         }
         for r in rows
     ]
+
+
+# ---------- 2단계(v2.0) — 손혜숙(2024): 학생 자기 질문(QAR 질문지 1·2) ----------
+def create_student_question(user_id: int, book_id: str, q_type: str, question_text: str) -> int:
+    """학생이 직접 만든 질문(q_type: 'fact'=질문지1 어휘·사실, 'inquiry'=질문지2 쟁점 질문)을 저장한다."""
+    qt = q_type if q_type in ("fact", "inquiry") else "inquiry"
+    now = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        return _insert_returning_id(
+            conn,
+            """
+            INSERT INTO student_questions (user_id, book_id, q_type, question_text, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, book_id, qt, question_text.strip(), now),
+        )
+
+
+def list_student_questions(user_id: int, book_id: str) -> list[dict]:
+    """특정 도서에서 해당 학생이 만든 자기 질문 목록을 최신순으로 반환한다."""
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT id, user_id, book_id, q_type, question_text, created_at
+            FROM student_questions
+            WHERE user_id = ? AND book_id = ?
+            ORDER BY id DESC
+            """,
+            (user_id, book_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_student_question(sq_id: int) -> dict | None:
+    """학생 자기 질문 1건을 id로 조회한다."""
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            "SELECT id, user_id, book_id, q_type, question_text, created_at FROM student_questions WHERE id = ?",
+            (int(sq_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_student_question(sq_id: int, user_id: int) -> None:
+    """학생이 본인의 자기 질문을 삭제한다."""
+    with get_conn() as conn:
+        _exec(conn, "DELETE FROM student_questions WHERE id = ? AND user_id = ?", (int(sq_id), user_id))
+
+
+def export_anonymized_student_questions(mask_pii: bool = False) -> list[dict]:
+    """연구 분석용 학생 자기 질문(QAR 질문지 1·2) 익명 CSV 데이터를 반환한다."""
+    import pii_guard
+
+    anon_map = get_anon_code_map()
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT sq.id, sq.user_id, sq.book_id, sq.q_type, sq.question_text, sq.created_at
+            FROM student_questions sq
+            JOIN users u ON u.id = sq.user_id
+            WHERE u.role = 'student'
+            ORDER BY sq.user_id ASC, sq.id ASC
+            """,
+        ).fetchall()
+    return [
+        {
+            "record_id": r["id"],
+            "anon_id": anon_map.get(r["user_id"], f"S{r['user_id']:03d}"),
+            "book_id": r["book_id"],
+            "question_id": f"sq-{r['id']}",
+            "q_type": r["q_type"],
+            "question_text": pii_guard.mask_pii(r["question_text"]) if mask_pii else r["question_text"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+# ---------- 2단계(v2.0) — 정인선(2010)·한혜경(2025): 학급 탐구공동체 토론 보드 ----------
+def list_community_board_items(book_id: str | None = None, viewer_user_id: int | None = None) -> list[dict]:
+    """성찰일지 토론 질문을 익명 독자 번호·추천 수·댓글 수와 함께 반환한다."""
+    anon_map = get_anon_code_map()
+    sql = """
+        SELECT r.id AS reflection_id, r.user_id, r.book_id, r.question_id,
+               r.changed_mind, r.content, r.discussion_question, r.created_at
+        FROM reflections r
+        WHERE r.id IN (
+            SELECT MAX(id) FROM reflections WHERE discussion_question != '' GROUP BY user_id, question_id
+        )
+    """
+    params: list = []
+    if book_id:
+        sql += " AND r.book_id = ?"
+        params.append(book_id)
+    sql += " ORDER BY r.id DESC"
+
+    with get_conn() as conn:
+        ref_rows = _exec(conn, sql, tuple(params)).fetchall()
+        vote_rows = _exec(
+            conn,
+            "SELECT reflection_id, user_id FROM community_votes",
+        ).fetchall()
+        cmt_rows = _exec(
+            conn,
+            """
+            SELECT id, reflection_id, user_id, response_type, content, created_at
+            FROM community_comments
+            ORDER BY id ASC
+            """,
+        ).fetchall()
+
+    votes_by_ref: dict[int, set[int]] = {}
+    for v in vote_rows:
+        votes_by_ref.setdefault(int(v["reflection_id"]), set()).add(int(v["user_id"]))
+
+    cmts_by_ref: dict[int, list[dict]] = {}
+    for c in cmt_rows:
+        item = dict(c)
+        item["anon_id"] = anon_map.get(int(c["user_id"]), f"교사/독자")
+        cmts_by_ref.setdefault(int(c["reflection_id"]), []).append(item)
+
+    items = []
+    for r in ref_rows:
+        rid = int(r["reflection_id"])
+        voters = votes_by_ref.get(rid, set())
+        cmts = cmts_by_ref.get(rid, [])
+        items.append(
+            {
+                "reflection_id": rid,
+                "user_id": int(r["user_id"]),
+                "anon_id": anon_map.get(int(r["user_id"]), f"독자"),
+                "book_id": r["book_id"],
+                "question_id": r["question_id"],
+                "changed_mind": r["changed_mind"],
+                "final_judgment": r["content"],
+                "discussion_question": r["discussion_question"],
+                "created_at": r["created_at"],
+                "vote_count": len(voters),
+                "voted_by_me": (viewer_user_id in voters) if viewer_user_id is not None else False,
+                "comments": cmts,
+                "comment_count": len(cmts),
+            }
+        )
+    # 추천 수 내림차순 → 댓글 수 → 최신순 정렬
+    items.sort(key=lambda x: (-x["vote_count"], -x["comment_count"], -x["reflection_id"]))
+    return items
+
+
+def toggle_community_vote(reflection_id: int, user_id: int) -> bool:
+    """학급 토론 안건 추천(👍)을 토글한다. 추천됨=True, 취소=False."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        row = _exec(
+            conn,
+            "SELECT id FROM community_votes WHERE reflection_id = ? AND user_id = ?",
+            (int(reflection_id), user_id),
+        ).fetchone()
+        if row is not None:
+            _exec(conn, "DELETE FROM community_votes WHERE id = ?", (row["id"],))
+            return False
+        _exec(
+            conn,
+            "INSERT INTO community_votes (reflection_id, user_id, created_at) VALUES (?, ?, ?)",
+            (int(reflection_id), user_id, now),
+        )
+        return True
+
+
+def add_community_comment(reflection_id: int, user_id: int, response_type: str, content: str) -> int:
+    """동료 토론 질문에 공감·반론·꼬리질문 한 줄 댓글을 저장한다."""
+    rt = response_type if response_type in config.COMMUNITY_RESPONSE_TYPES else "agree"
+    now = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        return _insert_returning_id(
+            conn,
+            """
+            INSERT INTO community_comments (reflection_id, user_id, response_type, content, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(reflection_id), user_id, rt, content.strip(), now),
+        )
+
+
+def export_anonymized_community_activity(mask_pii: bool = False) -> list[dict]:
+    """연구 분석용 탐구공동체 댓글·상호작용 익명 CSV 데이터를 반환한다."""
+    import pii_guard
+
+    anon_map = get_anon_code_map()
+    with get_conn() as conn:
+        rows = _exec(
+            conn,
+            """
+            SELECT c.id, c.reflection_id, r.book_id, r.question_id, c.user_id,
+                   c.response_type, c.content, c.created_at
+            FROM community_comments c
+            JOIN reflections r ON r.id = c.reflection_id
+            JOIN users u ON u.id = c.user_id
+            WHERE u.role = 'student'
+            ORDER BY c.id ASC
+            """,
+        ).fetchall()
+    return [
+        {
+            "comment_id": r["id"],
+            "reflection_id": r["reflection_id"],
+            "book_id": r["book_id"],
+            "question_id": r["question_id"],
+            "anon_id": anon_map.get(r["user_id"], f"S{r['user_id']:03d}"),
+            "response_type": r["response_type"],
+            "content": pii_guard.mask_pii(r["content"]) if mask_pii else r["content"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+# ---------- 2단계(v2.0) — Etkin(2025)·Li(2025): 교사 연구·수업 통제 설정 ----------
+def get_app_setting(key: str, default: str = "") -> str:
+    """app_settings 테이블에서 전역 운영/연구 통제 설정값을 조회한다."""
+    with get_conn() as conn:
+        row = _exec(conn, "SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def set_app_setting(key: str, value: str) -> None:
+    """app_settings 테이블에 전역 운영/연구 통제 설정값을 저장(upsert)한다."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        _exec(
+            conn,
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (key, str(value), now),
+        )
+
+
+def get_research_control_settings() -> dict:
+    """교사가 설정한 연구·수업 통제 모드 상태를 딕셔너리로 반환한다."""
+    with get_conn() as conn:
+        rows = _exec(conn, "SELECT key, value FROM app_settings").fetchall()
+    raw = {r["key"]: r["value"] for r in rows}
+    locked_provider = raw.get("locked_provider", config.DEFAULT_LLM_PROVIDER)
+    if locked_provider not in config.LLM_PROVIDERS:
+        locked_provider = config.DEFAULT_LLM_PROVIDER
+    return {
+        "research_lock_mode": raw.get("research_lock_mode", "0") == "1",
+        "locked_provider": locked_provider,
+        "adaptive_turn_cap": raw.get("adaptive_turn_cap", "1") == "1",
+        "prompt_version": raw.get("prompt_version", config.PROMPT_VERSION) or config.PROMPT_VERSION,
+    }

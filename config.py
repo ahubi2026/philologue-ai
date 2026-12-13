@@ -58,6 +58,29 @@ DEFAULT_MIN_ANSWER_LEN = 30
 
 # 5단계 소크라테스 AI 대화 설정
 MAX_CHAT_TURNS = int(get_setting("PHILOLOGUE_MAX_TURNS", "8"))
+# Etkin 외(2025) 전문성 역전 효과 방지: 독해 수준별 최대 AI 개입 턴 차별화
+MAX_TURNS_BY_LEVEL = {
+    "basic": min(MAX_CHAT_TURNS, 8),
+    "standard": min(MAX_CHAT_TURNS, 6),
+    "advanced": min(MAX_CHAT_TURNS, 4),
+}
+PROMPT_VERSION = "v2.0-socratic"
+
+# 허준행(2025) 메타 독자 · 한혜경(2025) 아첨 비판: AI 응답 비평 유형
+AI_ERROR_TYPES = {
+    "hallucination": "책에 없는 내용·사실 오류 (환각)",
+    "sycophancy": "무조건 동조·과도한 칭찬 (아첨)",
+    "leap": "근거 없는 비약·논리 어색함",
+    "direct_answer": "정답·요약을 대신 알려 주려 함",
+}
+
+# 정인선(2010) 탐구공동체: 동료 토론 질문 댓글 유형
+COMMUNITY_RESPONSE_TYPES = {
+    "agree": "👍 공감·근거 보태기",
+    "counter": "🔄 다른 관점·반론 제안",
+    "question": "❓ 꼬리 질문 던지기",
+}
+
 # 학생 1인당 하루 실API(Gemini/OpenAI) 응답 상한 (0이면 무제한, 교사는 제한 제외)
 DAILY_AI_QUOTA = int(get_setting("PHILOLOGUE_DAILY_AI_QUOTA", "40"))
 

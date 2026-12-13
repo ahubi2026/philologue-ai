@@ -114,6 +114,27 @@ def get_book(grade_id: str | None, book_id: str | None, include_inactive: bool =
     return next((b for b in grade["books"] if b["id"] == book_id), None)
 
 
+def _resolve_student_question(question_id: str) -> dict | None:
+    """'sq-<id>' 형식의 학생 자기 질문을 일반 문항 dict 형식으로 변환한다."""
+    if not question_id or not question_id.startswith("sq-"):
+        return None
+    try:
+        sq_id = int(question_id.split("-", 1)[1])
+    except ValueError:
+        return None
+    row = db.get_student_question(sq_id)
+    if row is None:
+        return None
+    return {
+        "id": question_id,
+        "stage": "나만의 질문" if row["q_type"] == "inquiry" else "어휘·내용 질문",
+        "text": row["question_text"],
+        "is_student_question": True,
+        "book_id": row["book_id"],
+        "q_type": row["q_type"],
+    }
+
+
 def get_question(
     grade_id: str | None,
     book_id: str | None,
@@ -122,6 +143,11 @@ def get_question(
 ) -> dict | None:
     book = get_book(grade_id, book_id, include_inactive=include_inactive)
     if book is None or not question_id:
+        return None
+    if question_id.startswith("sq-"):
+        sq = _resolve_student_question(question_id)
+        if sq and sq["book_id"] == book["id"]:
+            return sq
         return None
     return next((q for q in book["questions"] if q["id"] == question_id), None)
 
@@ -157,8 +183,14 @@ def get_book_by_id(book_id: str | None) -> tuple[dict | None, dict | None]:
 
 
 def get_question_by_id(question_id: str | None) -> tuple[dict | None, dict | None, dict | None]:
-    """question_id만으로 (grade, book, question)을 찾는다 (숨김 도서 포함)."""
+    """question_id만으로 (grade, book, question)을 찾는다 (숨김 도서 및 학생 자기 질문 포함)."""
     if not question_id:
+        return None, None, None
+    if question_id.startswith("sq-"):
+        sq = _resolve_student_question(question_id)
+        if sq:
+            g, b = get_book_by_id(sq["book_id"])
+            return g, b, sq
         return None, None, None
     for g in get_grades(include_inactive=True):
         for b in g["books"]:

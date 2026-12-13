@@ -17,7 +17,7 @@ import streamlit as st
 import config
 import db
 import llm_client
-from views import auth, diagnostic, library, reflection, socratic_chat, teacher, writing
+from views import auth, community, diagnostic, library, reflection, socratic_chat, teacher, writing
 from views.state import go, init_session_state, logout_session, restore_session_from_url
 
 st.set_page_config(page_title="필로로그 AI", page_icon="📖", layout="wide")
@@ -42,39 +42,55 @@ def show_sidebar() -> None:
             go("diagnostic", grade_id=None, book_id=None, question_id=None)
             st.rerun()
 
+        if st.button("🗣️ 학급 탐구공동체 보드", use_container_width=True):
+            go("community", grade_id=None, book_id=None, question_id=None)
+            st.rerun()
+
         st.divider()
         st.markdown("##### ⚙️ 대화 설정")
 
-        # LLM 엔진 전환 (Gemini / OpenAI / 데모 모드)
-        provider_keys = list(config.LLM_PROVIDERS.keys())
-        current_provider = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
-        if current_provider not in provider_keys:
-            current_provider = config.DEFAULT_LLM_PROVIDER
-        chosen_provider = st.selectbox(
-            "AI 엔진",
-            options=provider_keys,
-            index=provider_keys.index(current_provider),
-            format_func=lambda k: config.LLM_PROVIDERS[k],
-        )
-        st.session_state.llm_provider = chosen_provider
-        _, status_msg = llm_client.get_provider_status(chosen_provider)
-        st.caption(status_msg)
+        ctrl = db.get_research_control_settings()
+        is_student = user.get("role") != "teacher"
+        locked_for_student = is_student and ctrl["research_lock_mode"]
 
-        # 독해 수준 전환 (연구문제 3: 수준별 비계 테스트·조정)
-        level_keys = list(config.READING_LEVELS.keys())
-        current_level = user.get("reading_level", "standard")
-        if current_level not in level_keys:
-            current_level = "standard"
-        chosen_level = st.selectbox(
-            "독해 수준(질문 난이도)",
-            options=level_keys,
-            index=level_keys.index(current_level),
-            format_func=lambda k: config.READING_LEVELS[k],
-        )
-        if chosen_level != current_level:
-            db.update_reading_level(user["id"], chosen_level)
-            st.session_state.user["reading_level"] = chosen_level
-            st.rerun()
+        if locked_for_student:
+            st.info("🧪 **수업·연구 통제 모드**가 적용 중입니다. (교사 지정 엔진·수준 고정)")
+            st.session_state.llm_provider = ctrl["locked_provider"]
+            prov_label = config.LLM_PROVIDERS.get(ctrl["locked_provider"], ctrl["locked_provider"])
+            lv_label = config.READING_LEVELS.get(user.get("reading_level", "standard"), "표준")
+            st.caption(f"AI 엔진: **{prov_label}** (고정)")
+            st.caption(f"독해 수준: **{lv_label}** (교사/진단 배정 고정)")
+        else:
+            # LLM 엔진 전환 (Gemini / OpenAI / 데모 모드)
+            provider_keys = list(config.LLM_PROVIDERS.keys())
+            current_provider = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
+            if current_provider not in provider_keys:
+                current_provider = config.DEFAULT_LLM_PROVIDER
+            chosen_provider = st.selectbox(
+                "AI 엔진",
+                options=provider_keys,
+                index=provider_keys.index(current_provider),
+                format_func=lambda k: config.LLM_PROVIDERS[k],
+            )
+            st.session_state.llm_provider = chosen_provider
+            _, status_msg = llm_client.get_provider_status(chosen_provider)
+            st.caption(status_msg)
+
+            # 독해 수준 전환 (연구문제 3: 수준별 비계 테스트·조정)
+            level_keys = list(config.READING_LEVELS.keys())
+            current_level = user.get("reading_level", "standard")
+            if current_level not in level_keys:
+                current_level = "standard"
+            chosen_level = st.selectbox(
+                "독해 수준(질문 난이도)",
+                options=level_keys,
+                index=level_keys.index(current_level),
+                format_func=lambda k: config.READING_LEVELS[k],
+            )
+            if chosen_level != current_level:
+                db.update_reading_level(user["id"], chosen_level)
+                st.session_state.user["reading_level"] = chosen_level
+                st.rerun()
 
         if user.get("role") != "teacher" and config.DAILY_AI_QUOTA > 0:
             used_today = db.count_today_ai_calls(user["id"])
@@ -99,6 +115,7 @@ PAGES = {
     "reflection": reflection.show_reflection,
     "teacher": teacher.show_dashboard,
     "diagnostic": diagnostic.show_diagnostic,
+    "community": community.show_community,
 }
 
 

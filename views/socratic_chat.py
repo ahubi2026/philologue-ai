@@ -41,14 +41,25 @@ def show_chat() -> None:
         go("question", question_id=q["id"])
         st.rerun()
 
-    first_answer_text = latest_answer["answer"]
-    preferred_provider = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
+    # 2-① 김종윤(2025)·Bastani(2025): 첫 AI 대화 진입 시 1차 해석 원본 기준선(Baseline) 잠금
+    baseline_answer = db.lock_baseline_answer(user_id, q["id"]) or latest_answer
+    first_answer_text = baseline_answer["answer"]
+    evidence_quote = baseline_answer.get("evidence_quote", "")
+
+    # 2-⑤ 연구·수업 통제 설정 조회 (교사 잠금 시 지정 엔진 및 수준별 턴 상한 적용)
+    ctrl = db.get_research_control_settings()
+    is_student = user.get("role") != "teacher"
+    if is_student and ctrl["research_lock_mode"]:
+        preferred_provider = ctrl["locked_provider"]
+    else:
+        preferred_provider = st.session_state.get("llm_provider", config.DEFAULT_LLM_PROVIDER)
     active_provider, active_model, fallback_notice = llm_client.resolve_provider(preferred_provider)
+    prompt_version = ctrl["prompt_version"]
 
     # 상단 내비게이션
     nav_l, nav_r = st.columns(2)
     with nav_l:
-        if st.button("← 내 생각 고치기", use_container_width=True):
+        if st.button("← 1차 생각(원본) 보기", use_container_width=True):
             go("question", question_id=q["id"])
             st.rerun()
     with nav_r:
@@ -62,10 +73,12 @@ def show_chat() -> None:
     # 현재 모드 및 턴·일일 사용량 상태 배지
     logs = db.get_chat_logs(user_id, q["id"])
     user_turns = sum(1 for row in logs if row["role"] == "user")
-    max_turns = config.MAX_CHAT_TURNS
+    if ctrl["adaptive_turn_cap"]:
+        max_turns = config.MAX_TURNS_BY_LEVEL.get(reading_level, config.MAX_CHAT_TURNS)
+    else:
+        max_turns = config.MAX_CHAT_TURNS
     provider_label = config.LLM_PROVIDERS.get(active_provider, active_provider)
 
-    is_student = user.get("role") != "teacher"
     daily_limit = config.DAILY_AI_QUOTA
     today_calls = db.count_today_ai_calls(user_id) if (is_student and daily_limit > 0) else 0
     quota_exceeded = is_student and daily_limit > 0 and active_provider != "demo" and today_calls >= daily_limit
@@ -81,13 +94,17 @@ def show_chat() -> None:
         f"대화 진행: **{user_turns} / {max_turns}턴**"
         f"{quota_part}"
     )
+    if ctrl["adaptive_turn_cap"] and reading_level == "advanced":
+        st.caption("💡 심화 수준은 과도한 AI 개입을 줄이기 위해 핵심 반론 중심 최대 4턴으로 운영됩니다. (Etkin 외, 2025)")
     if fallback_notice:
         st.info(f"ℹ️ {fallback_notice} (실제 API를 쓰려면 `philologue/.env`에 키를 입력하세요.)")
 
-    # 1차 해석 고정 비교 카드
-    with st.expander("✏️ 내가 먼저 쓴 1차 생각 보기", expanded=True):
+    # 1차 해석 고정 비교 카드 (원본 잠금)
+    with st.expander("🔒 내가 먼저 쓴 1차 생각 원본 보기 (잠금 보존)", expanded=True):
+        if evidence_quote:
+            st.markdown(f"**📖 내가 찾은 원문 근거:** {evidence_quote}")
         st.write(first_answer_text)
-        st.caption(f"작성 시각: {latest_answer['created_at'].replace('T', ' ')}")
+        st.caption(f"원본 저장 시각: {baseline_answer['created_at'].replace('T', ' ')}")
 
     st.caption("🔒 대화창에 실명·학교·연락처 등 개인정보를 입력하지 마세요. (자동 감지 시 전송이 차단됩니다)")
 
@@ -106,6 +123,7 @@ def show_chat() -> None:
             reading_level=reading_level,
             turn_no=0,
             max_turns=max_turns,
+            evidence_quote=evidence_quote,
         )
         opening_messages = [{"role": "user", "content": prompts.build_opening_user_trigger(first_answer_text)}]
         try:
@@ -135,6 +153,7 @@ def show_chat() -> None:
                 turn_no=0,
                 reading_level=reading_level,
                 model_name=used_model,
+                prompt_version=prompt_version,
             )
             st.rerun()
         except Exception as exc:
@@ -142,17 +161,62 @@ def show_chat() -> None:
             st.info("사이드바에서 **데모(모의) 모드**로 전환하면 API 키 없이도 바로 테스트할 수 있습니다.")
             return
 
-    # 대화 내역 렌더링
+    # 대화 내역 렌더링 (+ 허준행 2025·한혜경 2025 메타 독자 비평 카드)
+    err_keys = list(config.AI_ERROR_TYPES.keys())
     for row in logs:
         avatar = "🤖" if row["role"] == "assistant" else "🧑‍🎓"
         with st.chat_message(row["role"], avatar=avatar):
             st.write(row["content"])
             if row["role"] == "assistant":
                 flagged = bool(row["flagged_error"])
-                btn_label = "📌 책과 다른 내용으로 표시됨 (취소)" if flagged else "🔍 AI가 책과 다른 말을 했나요? (표시하기)"
-                if st.button(btn_label, key=f"flag_{row['id']}", type="secondary"):
-                    db.toggle_flag_error(row["id"], user_id)
-                    st.rerun()
+                cur_err_type = row.get("error_type") or "hallucination"
+                if cur_err_type not in err_keys:
+                    cur_err_type = "hallucination"
+                cur_err_note = row.get("error_note") or ""
+
+                if flagged:
+                    err_label = config.AI_ERROR_TYPES.get(cur_err_type, "오류·편향 의심")
+                    note_preview = f" — {cur_err_note}" if cur_err_note else ""
+                    st.warning(f"📌 **메타 독자 비평 기록됨** (`{err_label}`){note_preview}")
+
+                exp_label = (
+                    "✏️ 내 메타 독자 비평 수정·취소"
+                    if flagged
+                    else "🔍 메타 독자 점검: AI 답변에 오류·아첨·비약이 있나요?"
+                )
+                with st.expander(exp_label, expanded=False):
+                    with st.form(f"critique_form_{row['id']}"):
+                        chosen_type = st.radio(
+                            "어떤 점이 이상하거나 아쉬웠나요?",
+                            options=err_keys,
+                            index=err_keys.index(cur_err_type),
+                            format_func=lambda k: config.AI_ERROR_TYPES[k],
+                            key=f"err_type_{row['id']}",
+                        )
+                        note_val = st.text_area(
+                            "원문과 대조한 내 생각·근거 1문장 (선택 또는 권장)",
+                            value=cur_err_note,
+                            height=70,
+                            placeholder="예: 책 42쪽에서는 주인공이 도망치지 않았는데, AI가 도망쳤다고 잘못 말했어요.",
+                            key=f"err_note_{row['id']}",
+                        )
+                        c_save, c_clear = st.columns(2)
+                        with c_save:
+                            save_crit = st.form_submit_button("비평 기록 저장 📌", use_container_width=True)
+                        with c_clear:
+                            clear_crit = st.form_submit_button("표시 취소", use_container_width=True, disabled=not flagged)
+                    if save_crit:
+                        cleaned_note = note_val.strip()
+                        found_pii = pii_guard.detect_pii(cleaned_note)
+                        if found_pii:
+                            st.error(pii_guard.format_pii_warning(found_pii))
+                        else:
+                            db.save_error_critique(row["id"], user_id, chosen_type, cleaned_note)
+                            st.success("메타 독자 비평이 기록되었습니다!")
+                            st.rerun()
+                    elif clear_crit and flagged:
+                        db.clear_error_critique(row["id"], user_id)
+                        st.rerun()
 
     # 입력창 또는 대화 종료/한도 초과 안내
     if user_turns >= max_turns:
@@ -182,6 +246,7 @@ def show_chat() -> None:
                     reading_level=reading_level,
                     turn_no=next_turn,
                     max_turns=max_turns,
+                    evidence_quote=evidence_quote,
                 )
                 api_messages = _build_api_history(logs, first_answer_text)
                 api_messages.append({"role": "user", "content": cleaned})
@@ -214,6 +279,7 @@ def show_chat() -> None:
                         turn_no=next_turn,
                         reading_level=reading_level,
                         model_name="",
+                        prompt_version=prompt_version,
                     )
                     db.save_chat_message(
                         user_id=user_id,
@@ -224,6 +290,7 @@ def show_chat() -> None:
                         turn_no=next_turn,
                         reading_level=reading_level,
                         model_name=used_model,
+                        prompt_version=prompt_version,
                     )
                     st.rerun()
                 except Exception as exc:
@@ -244,13 +311,14 @@ def show_chat() -> None:
     if not can_reflect:
         st.caption("소크라테스 AI의 질문에 최소 1번 이상 답한 뒤 최종 판단을 정리할 수 있어요.")
 
-    # 다음 문제 이동 및 교사/연구자용 시스템 프롬프트 확인
+    # 다음 문제 이동 (기본 4문항일 때만 표시)
     ids = [x["id"] for x in book["questions"]]
-    idx = ids.index(q["id"])
-    if idx + 1 < len(ids):
-        if st.button("다음 문제로 →", use_container_width=True):
-            go("question", question_id=ids[idx + 1])
-            st.rerun()
+    if q["id"] in ids:
+        idx = ids.index(q["id"])
+        if idx + 1 < len(ids):
+            if st.button("다음 문제로 →", use_container_width=True):
+                go("question", question_id=ids[idx + 1])
+                st.rerun()
 
     with st.expander("🔍 교사·연구자 확인용: 현재 적용된 소크라테스 프롬프트 보기", expanded=False):
         preview_prompt = prompts.build_system_prompt(
@@ -260,5 +328,6 @@ def show_chat() -> None:
             reading_level=reading_level,
             turn_no=user_turns,
             max_turns=max_turns,
+            evidence_quote=evidence_quote,
         )
         st.code(preview_prompt, language="text")

@@ -355,6 +355,42 @@ def show_dashboard() -> None:
                     st.success(f"{target['nickname']}({target['anon_id']}) 학생의 독해 수준을 '{config.READING_LEVELS[new_lv]}'(으)로 변경했습니다.")
                     st.rerun()
 
+        st.divider()
+        st.subheader("🧪 연구·수업 통제 모드 설정 (Etkin 2025 · Li 2025)")
+        st.caption(
+            "시범 수업·연구 적용 시 학생이 독해 수준이나 AI 엔진을 임의로 바꾸지 못하게 고정하고, "
+            "수준별 최대 턴 차별화(기초 8 / 표준 6 / 심화 4)와 프롬프트 버전을 로그에 기록합니다."
+        )
+        ctrl = db.get_research_control_settings()
+        prov_keys = list(config.LLM_PROVIDERS.keys())
+        with st.form("research_ctrl_form"):
+            lock_mode = st.checkbox(
+                "🔒 연구·수업 통제 모드 활성화 (학생 사이드바에서 독해 수준·AI 엔진 변경 잠금)",
+                value=ctrl["research_lock_mode"],
+            )
+            c_p, c_v = st.columns(2)
+            with c_p:
+                locked_prov = st.selectbox(
+                    "학생 고정 AI 엔진 (통제 모드 ON일 때 적용)",
+                    options=prov_keys,
+                    index=prov_keys.index(ctrl["locked_provider"]),
+                    format_func=lambda k: config.LLM_PROVIDERS[k],
+                )
+            with c_v:
+                p_ver = st.text_input("프롬프트 버전 태그 (로그 기록용)", value=ctrl["prompt_version"])
+            adapt_cap = st.checkbox(
+                "⚖️ 수준별 최대 AI 턴 차별화 적용 (기초 8턴 · 표준 6턴 · 심화 4턴 — 전문성 역전 효과 방지)",
+                value=ctrl["adaptive_turn_cap"],
+            )
+            saved_ctrl = st.form_submit_button("통제 설정 저장 💾", type="primary", use_container_width=True)
+        if saved_ctrl:
+            db.set_app_setting("research_lock_mode", "1" if lock_mode else "0")
+            db.set_app_setting("locked_provider", locked_prov)
+            db.set_app_setting("adaptive_turn_cap", "1" if adapt_cap else "0")
+            db.set_app_setting("prompt_version", p_ver.strip() or config.PROMPT_VERSION)
+            st.success("연구·수업 통제 설정이 저장되었습니다!")
+            st.rerun()
+
     # ---------- 탭 2: 학생별 사고 과정(1차 생각 → AI 대화 → 최종 판단) 열람 ----------
     elif active_tab == TAB_NAMES[1]:
         st.subheader("학생별 사고 변화 열람 (1차 해석 → AI 문답 → 최종 판단)")
@@ -388,12 +424,20 @@ def show_dashboard() -> None:
                         if not ans_hist:
                             st.caption("기록 없음")
                         else:
-                            st.write(ans_hist[-1]["answer"])
-                            st.caption(f"최신 저장: {ans_hist[-1]['created_at'].replace('T', ' ')} (총 {len(ans_hist)}회 저장)")
+                            shown_a = next((x for x in ans_hist if x.get("is_baseline")), ans_hist[-1])
+                            if shown_a.get("is_baseline"):
+                                st.caption("🔒 원본 기준선(Baseline) 잠금 보존됨")
+                            if shown_a.get("evidence_quote"):
+                                st.markdown(f"**📖 원문 근거:** {shown_a['evidence_quote']}")
+                            st.write(shown_a["answer"])
+                            st.caption(f"저장 시각: {shown_a['created_at'].replace('T', ' ')} (총 {len(ans_hist)}회 저장)")
                             if len(ans_hist) > 1:
-                                with st.expander(f"이전 수정 이력 보기 ({len(ans_hist) - 1}건)"):
-                                    for idx, old in enumerate(ans_hist[:-1], start=1):
-                                        st.markdown(f"**{idx}차** ({old['created_at'].replace('T', ' ')})")
+                                with st.expander(f"전체 저장 이력 보기 ({len(ans_hist)}건)"):
+                                    for idx, old in enumerate(ans_hist, start=1):
+                                        tag = " [🔒원본]" if old.get("is_baseline") else ""
+                                        st.markdown(f"**{idx}차{tag}** ({old['created_at'].replace('T', ' ')})")
+                                        if old.get("evidence_quote"):
+                                            st.caption(f"근거: {old['evidence_quote']}")
                                         st.write(old["answer"])
                 with c2:
                     with st.container(border=True):
@@ -672,24 +716,46 @@ def show_dashboard() -> None:
     elif active_tab == TAB_NAMES[3]:
         flagged_logs = db.get_flagged_chat_logs()
         discussions = db.get_latest_discussion_questions()
-        st.subheader("📌 학생이 표시한 AI 오류·환각 의심 로그")
-        st.caption("교사가 원문과 대조해 AI 오독 여부를 최종 검증하고 프롬프트/맥락을 보완하는 영역입니다.")
+        st.subheader("📌 학생 메타 독자 점검: AI 오류·아첨·비약 비평 로그")
+        st.caption("허준행(2025)·한혜경(2025) 반영 — 학생이 원문과 대조해 남긴 AI 오류·아첨 비평을 교사가 최종 검증합니다.")
         if not flagged_logs:
-            st.success("현재 오류로 표시된 AI 응답이 없습니다.")
+            st.success("현재 오류·비평으로 표시된 AI 응답이 없습니다.")
         else:
+            # 오류 유형별 분포 요약
+            type_counts: dict[str, int] = {}
             for item in flagged_logs:
+                et = item.get("error_type") or "hallucination"
+                label_et = config.AI_ERROR_TYPES.get(et, "기타/미분류")
+                type_counts[label_et] = type_counts.get(label_et, 0) + 1
+            st.dataframe(
+                [{"비평 유형": k, "건수": v} for k, v in type_counts.items()],
+                use_container_width=True,
+                hide_index=True,
+            )
+            for item in flagged_logs:
+                et_label = config.AI_ERROR_TYPES.get(item.get("error_type") or "", "오류 의심(단순 표시)")
                 with st.container(border=True):
                     st.markdown(
-                        f"**{item['anon_id']} ({item['nickname']})** · {_question_label(item['question_id'])}"
+                        f"**{item['anon_id']} ({item['nickname']})** · `{et_label}` · {_question_label(item['question_id'])}"
                     )
                     st.write(item["content"])
+                    if item.get("error_note"):
+                        st.info(f"🧑‍🎓 **학생 메타 독자 근거:** {item['error_note']}")
                     st.caption(
-                        f"모델: {item['model_name'] or '미기록'} · 턴 {item['turn_no']} · {item['created_at'].replace('T', ' ')}"
+                        f"모델: {item['model_name'] or '미기록'} · 프롬프트: {item.get('prompt_version') or '-'} · "
+                        f"턴 {item['turn_no']} · {item['created_at'].replace('T', ' ')}"
                     )
 
         st.divider()
-        st.subheader("💬 공동체 토론 질문 모아보기 (4단계 수업 활용)")
-        st.caption("학생들이 성찰일지에서 만든 토론 질문을 도서별로 모아 교실 토론 발제로 활용할 수 있습니다.")
+        top_l, top_r = st.columns([3, 1])
+        with top_l:
+            st.subheader("💬 공동체 토론 질문 모아보기 (4단계 수업 활용)")
+            st.caption("학생들이 성찰일지에서 만든 토론 질문을 도서별로 모아 교실 토론 발제로 활용할 수 있습니다.")
+        with top_r:
+            st.write("")
+            if st.button("🗣️ 탐구공동체 보드 열기 →", use_container_width=True):
+                go("community", book_id=None)
+                st.rerun()
         if not discussions:
             st.info("아직 학생들이 등록한 토론 질문이 없습니다.")
         else:
@@ -720,23 +786,28 @@ def show_dashboard() -> None:
             "모든 파일은 **학생 계정(`role='student'`)만 포함**하며, 아이디와 별명을 제거하고 "
             "**익명 참여번호(`S001`, `S002`…)**로 자동 변환합니다. (Excel 한글 호환 UTF-8 BOM CSV)"
         )
-        datasets = db.export_anonymized_datasets()
+        mask_pii_opt = st.checkbox(
+            "🔒 자유서술 개인정보(PII) 일괄 자동 마스킹 적용 (연구 공유·심사 제출 시 권장)",
+            value=True,
+            key="csv_mask_pii",
+        )
+        datasets = db.export_anonymized_datasets(mask_pii=mask_pii_opt)
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
 
         export_specs = [
             (
-                "1) 1차 해석 전체 (answers)",
+                "1) 1차 해석 전체 (answers · 원문 근거·원본 잠금 포함)",
                 f"philologue_answers_{stamp}.csv",
                 datasets["answers"],
-                ["record_id", "anon_id", "reading_level", "book_id", "question_id", "char_len", "answer", "created_at"],
-                "학생이 AI 대화 전에 작성한 1차 해석과 수정 이력 전체",
+                ["record_id", "anon_id", "reading_level", "book_id", "question_id", "is_baseline", "char_len", "evidence_quote", "answer", "created_at"],
+                "학생이 AI 대화 전에 작성한 1차 해석, 원문 근거 인용, 원본 기준선 잠금 여부",
             ),
             (
-                "2) AI 대화 로그 전체 (chat_logs)",
+                "2) AI 대화 로그 전체 (chat_logs · 메타 독자 비평·프롬프트 버전 포함)",
                 f"philologue_chat_logs_{stamp}.csv",
                 datasets["chat_logs"],
-                ["log_id", "anon_id", "book_id", "question_id", "turn_no", "role", "reading_level", "model_name", "flagged_error", "content", "created_at"],
-                "턴별 AI 발문·학생 응답·사용 모델·독해 수준·오류 표시 로그 전체",
+                ["log_id", "anon_id", "book_id", "question_id", "turn_no", "role", "reading_level", "model_name", "prompt_version", "flagged_error", "error_type", "error_note", "content", "created_at"],
+                "턴별 AI 발문·학생 응답·사용 모델·프롬프트 버전·메타 독자 오류/아첨 비평 로그 전체",
             ),
             (
                 "3) 최종 판단·성찰일지 전체 (reflections)",
@@ -762,6 +833,20 @@ def show_dashboard() -> None:
                 db.export_anonymized_diagnostics(),
                 ["record_id", "anon_id", "phase", "school_level", "score", "max_score", "assigned_level", "created_at"],
                 "QAR 4문항 사전·사후 독해 수준 진단 점수 및 자동 배정 수준 기록",
+            ),
+            (
+                "6) 학생 자기 질문 (QAR 질문지 1·2 · 손혜숙 2024)",
+                f"philologue_student_questions_{stamp}.csv",
+                db.export_anonymized_student_questions(mask_pii=mask_pii_opt),
+                ["record_id", "anon_id", "book_id", "question_id", "q_type", "question_text", "created_at"],
+                "학생이 직접 생성한 어휘·내용 질문(fact) 및 쟁점 질문(inquiry) 목록",
+            ),
+            (
+                "7) 학급 탐구공동체 댓글·상호작용 (community · 정인선 2010)",
+                f"philologue_community_comments_{stamp}.csv",
+                db.export_anonymized_community_activity(mask_pii=mask_pii_opt),
+                ["comment_id", "reflection_id", "book_id", "question_id", "anon_id", "response_type", "content", "created_at"],
+                "동료 토론 질문에 남긴 공감·반론·꼬리질문 상호작용 기록",
             ),
         ]
 

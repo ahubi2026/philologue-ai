@@ -66,8 +66,9 @@ def build_system_prompt(
     reading_level: str = "standard",
     turn_no: int = 0,
     max_turns: int = 8,
+    evidence_quote: str = "",
 ) -> str:
-    """소크라테스식 대화 규칙 6요소를 조합해 시스템 프롬프트를 생성한다."""
+    """소크라테스식 대화 규칙 6요소 + Bastani식 교사 가드레일을 조합해 시스템 프롬프트를 생성한다."""
     level_guide = SCAFFOLDING_GUIDE.get(reading_level, SCAFFOLDING_GUIDE["standard"])
     turn_guide = _turn_phase_guide(turn_no, max_turns)
     context_block = book.get("context_for_ai", "").strip()
@@ -78,6 +79,24 @@ def build_system_prompt(
             "- 주의: 별도 발췌 원문이 제공되지 않았으므로 구체적 쪽수나 불확실한 대사를 지어내지 말고, "
             "학생에게 직접 본문 장면을 확인·인용하도록 요청하세요."
         )
+
+    guardrail_lines = []
+    key_scenes = book.get("key_scenes") or []
+    if key_scenes:
+        guardrail_lines.append("- 교사 검증 핵심 장면 단서:\n  * " + "\n  * ".join(key_scenes))
+    misconceptions = book.get("common_misconceptions") or []
+    if misconceptions:
+        guardrail_lines.append(
+            "- 학생이 흔히 빠지는 오개념·단순화(정답을 말하지 말고 질문으로 스스로 점검하게 유도):\n  * "
+            + "\n  * ".join(misconceptions)
+        )
+    guardrail_block = ("\n" + "\n".join(guardrail_lines)) if guardrail_lines else ""
+
+    evidence_section = (
+        f"\n- 학생이 직접 찾은 본문 근거 장면·쪽수·문장: \"\"\"{evidence_quote.strip()}\"\"\""
+        if evidence_quote and evidence_quote.strip()
+        else "\n- 학생이 본문 근거 인용을 아직 적지 않았으므로, 대화 초반에 구체적인 책 속 장면을 먼저 떠올려 보도록 요청하세요."
+    )
 
     return f"""당신은 독서교육용 소크라테스식 대화 파트너 '필로로그 AI'입니다.
 당신의 목적은 정답을 가르치는 것이 아니라, 학생이 스스로 읽고 근거를 찾고 판단하도록 질문으로 돕는 것입니다.
@@ -101,10 +120,10 @@ def build_system_prompt(
 - 중점 사고력: {book['focus']}
 - 현재 사고 단계: {question['stage']}
 - 생각해볼 문제: {question['text']}
-{context_section}
+{context_section}{guardrail_block}
 
-[4. 학생이 AI 대화 전에 작성한 1차 해석]
-\"\"\"{first_answer.strip()}\"\"\"
+[4. 학생이 AI 대화 전에 작성한 1차 해석 (원본 기준선)]
+\"\"\"{first_answer.strip()}\"\"\"{evidence_section}
 
 [5. 수준별 비계 조정 지침]
 {level_guide}
