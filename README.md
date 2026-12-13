@@ -1,5 +1,10 @@
 # 📖 필로로그 AI (Philologue AI)
 
+> [!TIP]
+> **🚀 최신 상용 웹 버전 (`Next.js + FastAPI · Vercel + Google Cloud Run 서울`) 별도 문서 안내**  
+> 최근 업그레이드된 초고속 웹 아키텍처와 배포·운영 문서는 기존 Streamlit 문서와 구분해 별도로 정리되어 있습니다.  
+> 👉 **메인 웹앱**: [https://philologue-ai.vercel.app](https://philologue-ai.vercel.app) · **신규 웹 README**: [README_WEB_V2.md](./README_WEB_V2.md) · **신규 웹 배포 가이드**: [DEPLOY_GUIDE_WEB_V2.md](./DEPLOY_GUIDE_WEB_V2.md)
+
 > **읽고, 철학적으로 묻고, 스스로 판단하다**  
 > 전통적 읽기를 보존하는 생성형 AI 기반 소크라테스식 독서교육 모델 & 연구 웹 플랫폼 (`v2.0`)
 

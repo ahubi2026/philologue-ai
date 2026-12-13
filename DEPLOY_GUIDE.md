@@ -1,5 +1,8 @@
 # 필로로그 AI — 클라우드 웹 배포 가이드 (Streamlit Community Cloud + Supabase)
 
+> [!TIP]
+> **신규 상용 웹 아키텍처 (`Next.js + FastAPI + Cloud Run 서울 + Vercel + Keep-Alive`) 배포 가이드**는 별도 문서 [DEPLOY_GUIDE_WEB_V2.md](./DEPLOY_GUIDE_WEB_V2.md)로 구분되어 있습니다. 이 문서는 기존 Streamlit Cloud 배포 절차입니다.
+
 학생 10~15명 시범수업을 위해 **영구 클라우드 DB(Supabase PostgreSQL)**와 **Streamlit Community Cloud**에 배포하는 절차입니다.
 *(로컬 PC에서 실행할 때는 `DATABASE_URL`이 비어 있으므로 자동으로 기존 SQLite로 동작합니다.)*
 
