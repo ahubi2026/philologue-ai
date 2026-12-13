@@ -1,0 +1,15 @@
+.git/
+.github/
+.env
+.streamlit/
+frontend/
+views/
+scripts/
+__pycache__/
+*.pyc
+data/*.db*
+*비번*.txt
+*password*.txt
+*secret*.txt
+supabase*.txt
+*.md
