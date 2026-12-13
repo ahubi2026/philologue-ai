@@ -1,18 +1,31 @@
-"""catalog.py — 도서·문항 메타데이터(books.json + DB custom_books 병합) 로딩 및 조회"""
+"""catalog.py — 도서·문항 메타데이터(books.json + DB custom_books 병합) 로딩 및 조회
+
+Streamlit 의존성 없이 FastAPI 백엔드와 Streamlit 양쪽에서 동일하게 동작하도록
+표준 라이브러리 캐시(lru_cache + 30초 TTL 메모리 캐시)를 사용한다.
+"""
 import copy
 import json
-
-import streamlit as st
+import time
+from functools import lru_cache
 
 import config
 import db
 
 STAGES_ORDER = ("해석", "근거·추론", "반론·평가", "나와 연결하기")
 
+_CUSTOM_BOOKS_CACHE: tuple[float, list[dict]] | None = None
+_CUSTOM_BOOKS_TTL_SEC = 30.0
 
-@st.cache_data
+
+def invalidate_custom_books_cache() -> None:
+    """교사가 도서를 추가·수정·삭제했을 때 커스텀 도서 캐시를 즉시 비운다."""
+    global _CUSTOM_BOOKS_CACHE
+    _CUSTOM_BOOKS_CACHE = None
+
+
+@lru_cache(maxsize=1)
 def load_books() -> dict:
-    """기본 books.json(60권)을 캐시해 반환한다."""
+    """기본 books.json(60권)을 메모리에 캐시해 반환한다."""
     with open(config.BOOKS_PATH, encoding="utf-8") as f:
         return json.load(f)
 
@@ -23,8 +36,14 @@ def get_base_book_ids() -> set[str]:
 
 
 def _safe_list_custom_books() -> list[dict]:
+    global _CUSTOM_BOOKS_CACHE
+    now = time.monotonic()
+    if _CUSTOM_BOOKS_CACHE is not None and (now - _CUSTOM_BOOKS_CACHE[0]) < _CUSTOM_BOOKS_TTL_SEC:
+        return copy.deepcopy(_CUSTOM_BOOKS_CACHE[1])
     try:
-        return db.list_custom_books()
+        rows = db.list_custom_books()
+        _CUSTOM_BOOKS_CACHE = (now, rows)
+        return copy.deepcopy(rows)
     except Exception:
         return []
 

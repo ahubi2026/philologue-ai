@@ -21,6 +21,9 @@ DB_PATH = config.DB_PATH
 _SCHEMA_VERSION = 5
 _INITIALIZED_TARGETS: set[tuple[str, str, int]] = set()
 _INIT_LOCK = threading.Lock()
+_PG_POOL = None
+_PG_POOL_URL = ""
+_PG_POOL_LOCK = threading.Lock()
 
 
 def _normalized_pg_url() -> str:
@@ -73,10 +76,54 @@ def _is_integrity_error(exc: Exception) -> bool:
     return cls_name in ("IntegrityError", "UniqueViolation")
 
 
+def _get_pg_pool(url: str):
+    """psycopg_pool이 설치된 환경에서는 재사용 커넥션 풀을 열어 TCP/SSL 재연결 지연을 제거한다."""
+    global _PG_POOL, _PG_POOL_URL
+    try:
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+    except ImportError:
+        return None
+
+    with _PG_POOL_LOCK:
+        if _PG_POOL is not None and _PG_POOL_URL == url:
+            return _PG_POOL
+        if _PG_POOL is not None:
+            try:
+                _PG_POOL.close()
+            except Exception:
+                pass
+        connect_kwargs = {
+            "row_factory": dict_row,
+            "prepare_threshold": None,
+            "connect_timeout": 10,
+        }
+        if "sslmode=" not in url and "localhost" not in url and "127.0.0.1" not in url:
+            connect_kwargs["sslmode"] = "require"
+        _PG_POOL = ConnectionPool(
+            conninfo=url,
+            min_size=1,
+            max_size=10,
+            timeout=15,
+            kwargs=connect_kwargs,
+            open=True,
+        )
+        _PG_POOL_URL = url
+        return _PG_POOL
+
+
 @contextmanager
 def get_conn():
-    """트랜잭션 처리와 연결 종료(close)를 보장하는 DB 컨텍스트 매니저."""
+    """트랜잭션 처리와 연결 반환/종료를 보장하는 DB 컨텍스트 매니저 (PostgreSQL 커넥션 풀 지원)."""
     if is_postgres():
+        url = _normalized_pg_url()
+        pool = _get_pg_pool(url)
+        if pool is not None:
+            with pool.connection() as conn:
+                with conn.transaction():
+                    yield conn
+            return
+
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -86,7 +133,6 @@ def get_conn():
                 "`pip install -r requirements.txt`를 실행해 주세요."
             ) from exc
 
-        url = _normalized_pg_url()
         connect_kwargs = {
             "row_factory": dict_row,
             # Supabase PgBouncer Transaction Pooler(6543) 호환을 위해 prepared statement 비활성화
@@ -111,6 +157,13 @@ def get_conn():
                 yield conn
         finally:
             conn.close()
+
+
+def ping_db() -> bool:
+    """Keep-Alive 및 헬스체크용 초경량 DB 연결 확인 쿼리(SELECT 1)."""
+    with get_conn() as conn:
+        row = _exec(conn, "SELECT 1 AS ok").fetchone()
+    return bool(row and row["ok"] == 1)
 
 
 def _ensure_column_sqlite(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:

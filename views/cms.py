@@ -136,6 +136,7 @@ def _render_add_book(grades: list[dict], teacher_user_id: int) -> None:
                 is_override=False,
                 created_by=teacher_user_id,
             )
+            catalog.invalidate_custom_books_cache()
             # 입력 상태 초기화
             for k in (
                 "cms_add_title", "cms_add_theme", "cms_add_author", "cms_add_pub",
@@ -252,6 +253,7 @@ def _render_edit_books(grades: list[dict], teacher_user_id: int) -> None:
                 is_override=is_base,
                 created_by=teacher_user_id,
             )
+            catalog.invalidate_custom_books_cache()
             st.success(f"『{e_title.strip()}』({bid}) 수정사항이 저장되었습니다!")
             st.rerun()
 
@@ -260,11 +262,13 @@ def _render_edit_books(grades: list[dict], teacher_user_id: int) -> None:
     if src == "override":
         if st.button("↩️ 이 도서를 기본 60권 원본으로 되돌리기", key=f"reset_{bid}"):
             db.delete_custom_book(bid)
+            catalog.invalidate_custom_books_cache()
             st.success("기본 원본 도서 내용과 공개 상태로 되돌렸습니다.")
             st.rerun()
     elif src == "custom":
         if st.button("🗑️ 이 커스텀 도서 삭제하기", key=f"del_{bid}"):
             db.delete_custom_book(bid)
+            catalog.invalidate_custom_books_cache()
             st.success(f"교사 추가 도서({bid})를 삭제했습니다.")
             st.rerun()
 

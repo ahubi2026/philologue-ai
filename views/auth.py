@@ -12,6 +12,19 @@ _LOCKOUT_SECONDS = 30
 
 
 def show_login() -> None:
+    # 화면 횡폭이 넓어져도 로그인/회원가입 입력칸이 과도하게 늘어나지 않도록 460px 중앙 카드로 고정
+    st.markdown(
+        """
+        <style>
+        section.main .block-container {
+            max-width: 460px !important;
+            margin: 0 auto !important;
+            padding-top: 2.5rem !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     st.title("📖 필로로그 AI")
     st.caption("읽고, 철학적으로 묻고, 스스로 판단하다")
 

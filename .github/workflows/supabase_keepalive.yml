@@ -1,0 +1,28 @@
+name: Supabase Keep-Alive (Prevent 7-Day Auto-Pause)
+
+on:
+  schedule:
+    # 3일마다 UTC 00:00 (한국시간 오전 9시) 자동 실행하여 Supabase 7일 미사용 일시중지 방지
+    - cron: "0 0 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight DB driver
+        run: pip install "psycopg[binary]>=3.2.0" "python-dotenv>=1.0.0"
+
+      - name: Ping Supabase PostgreSQL & Backend Health
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BACKEND_HEALTH_URL: ${{ secrets.BACKEND_HEALTH_URL }}
+        run: python scripts/keepalive.py
